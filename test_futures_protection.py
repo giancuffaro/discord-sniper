@@ -457,5 +457,346 @@ class TheProofHarness(unittest.TestCase):
                 self.assertNotIn('--live', line)
 
 
+class LiveStopWiring(unittest.TestCase):
+    """The live path (12/7 wiring): a confirmed fill arms a verified broker
+    stop; a failed or unverifiable stop halts entries; exits go through
+    the stop, never beside it; a dry run sends nothing."""
+
+    def _broker(self, contract='MESZ6', fill='7000.00',
+                stop_status='SUBMITTED', stop_symbol=None,
+                entry_status='FILLED', entry_symbol=None,
+                exit_status='FILLED', exit_px='6975.00', held=True):
+        placed, state = {}, {'stop': stop_status, 'replaced': False}
+        wb = Mock(futures_account_id='F1')
+        api = wb.trade.order_v3
+
+        def place(account, orders):
+            o = orders[0]
+            placed[o['client_order_id']] = o
+            return Mock(status_code=200, **{'json.return_value':
+                        {'data': {'order_id': 'B%d' % len(placed)}}})
+
+        def detail(account, cid):
+            o = placed.get(cid, {})
+            if cid.startswith('sniperstop'):
+                row = dict(o, status=state['stop'])
+                if state['stop'] == 'FILLED':
+                    row['avg_fill_price'] = exit_px
+                if state['replaced']:
+                    row = dict(row, order_type='MARKET',
+                               status=exit_status, avg_fill_price=exit_px)
+                if stop_symbol:
+                    row['symbol'] = stop_symbol
+            elif cid.startswith('sniperentry'):
+                row = {'client_order_id': cid,
+                       'symbol': entry_symbol or contract,
+                       'side': o.get('side', 'BUY'), 'status': entry_status,
+                       'quantity': '1', 'filled_quantity': '1',
+                       'avg_fill_price': fill}
+            else:
+                row = dict(o, status='FILLED', avg_fill_price=exit_px)
+            return Mock(status_code=200,
+                        **{'json.return_value': {'orders': [row]}})
+
+        def replace(account, orders):
+            o = orders[0]
+            if o.get('order_type') == 'MARKET':
+                state['replaced'] = True
+            else:                       # a stop move keeps the same id
+                placed[o['client_order_id']] = dict(
+                    placed.get(o['client_order_id'], {}),
+                    stop_price=o.get('stop_price'))
+            return Mock(status_code=200)
+
+        def cancel(account, cid):
+            state['stop'] = 'CANCELLED'
+            return Mock(status_code=200)
+
+        api.place_order.side_effect = place
+        api.get_order_detail.side_effect = detail
+        api.replace_order.side_effect = replace
+        api.cancel_order.side_effect = cancel
+        wb.futures_positions.return_value = (
+            [{'symbol': contract, 'qty': 1, 'kind': 'future'}]
+            if held else [])
+        return wb, api, placed, state
+
+    class _StubBook:
+        def __init__(self, halt=None, info=None):
+            self.halt = halt
+            self._info = info or {}
+            self.sent, self.finished, self.trimmed = [], [], []
+            self.halts, self.armed = [], []
+
+        def futures_halt_reason(self):
+            return self.halt
+
+        def entry_sent(self, order, ticket):
+            self.sent.append((order, ticket))
+
+        def info(self, key):
+            return dict(self._info)
+
+        def claim(self, key):
+            return True
+
+        def finish(self, key, state, why, price=None):
+            self.finished.append((key, state, why, price))
+
+        def trim(self, key, n, price, why):
+            self.trimmed.append((key, n))
+
+        def halt_futures(self, key, reason, cid=None):
+            self.halts.append((key, reason, cid))
+
+        def arm_futures_stop(self, key):
+            self.armed.append(key)
+
+    def _book_with_position(self, wb, simulated=False, **over):
+        import positions
+        notes = []
+        book = positions.Book(wb, notes.append, simulated=simulated)
+        p = {'key': 'room|MES', 'kind': 'future', 'symbol': 'MES',
+             'state': positions.FILLED, 'qty': 1, 'direction': 1,
+             'fill': 7000.0, 'live': True, 'paper': False,
+             'their_stop': 6975.0, 'their_target': 7050.0,
+             'fut_contract': 'MESZ6', 'fut_entry_cid': 'sniperentryTEST1',
+             'fut_stop_cid': None, 'fut_stop_payload': None,
+             'fut_stop_state': None, 'fut_stop_price': None,
+             'fut_stop_fill': None, 'stop': None, 'who': 'room',
+             'mult': 5.0, 'cost': 0.0, 'entries': [], 'exits': [],
+             'trade_pl': 0.0}
+        p.update(over)
+        with book._lock:
+            book._pos['room|MES'] = p
+        return book, notes
+
+    def _open(self, wb, book):
+        with patch.object(futures, 'protection_proof_state',
+                          return_value=(True, 'proved')), \
+                patch.object(futures, 'front_month',
+                             return_value='MESZ6') as fm:
+            ok, msg = futures.execute(
+                wb, book,
+                {'action': 'OPEN', 'symbol': 'MES', 'direction': 'LONG',
+                 'limit': 7000, 'their_stop': 6975, 'their_target': 7050,
+                 'trader': 'room'},
+                'room|MES', lambda _: None)
+        return ok, msg, fm
+
+    # -- entries -----------------------------------------------------------
+    def test_open_reserves_the_entry_id_and_books_the_stop_handles(self):
+        wb, api, placed, _state = self._broker()
+        book = self._StubBook()
+        ok, msg, _fm = self._open(wb, book)
+        self.assertTrue(ok, msg)
+        self.assertIn('Protective stop', msg)
+        # Exactly one send: the entry. The stop waits for the fill.
+        self.assertEqual(api.place_order.call_count, 1)
+        combo = list(placed.values())[0]
+        cid = combo['client_order_id']
+        self.assertTrue(cid.startswith('sniperentry'))
+        _order, ticket = book.sent[0]
+        self.assertEqual(ticket['fut_entry_cid'], cid)
+        self.assertEqual(ticket['fut_contract'], 'MESZ6')
+
+    def test_a_halted_book_refuses_the_open_before_any_broker_lookup(self):
+        wb, api, _placed, _state = self._broker()
+        book = self._StubBook(halt='stop sniperstopX unverified')
+        ok, msg, fm = self._open(wb, book)
+        self.assertFalse(ok)
+        self.assertIn('halted', msg)
+        self.assertIn('no order was sent', msg)
+        fm.assert_not_called()
+        api.place_order.assert_not_called()
+
+    def test_an_open_without_a_book_refuses_rather_than_run_unprotected(self):
+        wb, api, _placed, _state = self._broker()
+        ok, msg, _fm = self._open(wb, None)
+        self.assertFalse(ok)
+        self.assertIn('no position book', msg)
+        api.place_order.assert_not_called()
+
+    # -- arming ------------------------------------------------------------
+    def test_a_confirmed_fill_arms_a_verified_broker_stop(self):
+        wb, api, placed, _state = self._broker()
+        book, _notes = self._book_with_position(wb)
+        book.arm_futures_stop('room|MES')
+        self.assertEqual(api.place_order.call_count, 1)
+        payload = list(placed.values())[0]
+        self.assertEqual((payload['order_type'], payload['side'],
+                          payload['stop_price'], payload['symbol']),
+                         ('STOP_LOSS', 'SELL', '6975', 'MESZ6'))
+        p = book.info('room|MES')
+        self.assertEqual(p['fut_stop_state'], 'working')
+        self.assertEqual(p['stop'], 6975.0)
+        self.assertIsNone(book.futures_halt_reason())
+
+    def test_a_rejected_stop_halts_entries_and_is_never_retried_blind(self):
+        wb, api, _placed, _state = self._broker(stop_status='REJECTED')
+        book, _notes = self._book_with_position(wb)
+        book.arm_futures_stop('room|MES')
+        self.assertEqual(api.place_order.call_count, 1)
+        self.assertEqual(book.info('room|MES')['fut_stop_state'], 'failed')
+        self.assertIn('NO broker stop', book.futures_halt_reason())
+
+    def test_an_unverified_stop_halts_and_no_second_stop_is_placed(self):
+        wb, api, _placed, _state = self._broker(stop_symbol='MNQZ6')
+        book, _notes = self._book_with_position(wb)
+        book.arm_futures_stop('room|MES')
+        self.assertEqual(api.place_order.call_count, 1)
+        self.assertIn('not verified', book.futures_halt_reason())
+
+    def test_an_unproven_entry_fill_places_no_stop_at_all(self):
+        wb, api, _placed, _state = self._broker(entry_symbol='MNQZ6')
+        book, _notes = self._book_with_position(wb)
+        book.arm_futures_stop('room|MES')
+        api.place_order.assert_not_called()
+        self.assertIn('cannot be proven', book.futures_halt_reason())
+
+    def test_a_dry_run_position_sends_nothing_and_keeps_the_book_level(self):
+        wb, api, _placed, _state = self._broker()
+        book, _notes = self._book_with_position(
+            wb, simulated=True, live=False, paper=False)
+        book.arm_futures_stop('room|MES')
+        api.place_order.assert_not_called()
+        self.assertEqual(book.info('room|MES')['stop'], 6975.0)
+        self.assertIsNone(book.futures_halt_reason())
+
+    def test_arming_twice_places_one_stop(self):
+        wb, api, _placed, _state = self._broker()
+        book, _notes = self._book_with_position(wb)
+        book.arm_futures_stop('room|MES')
+        book.arm_futures_stop('room|MES')
+        self.assertEqual(api.place_order.call_count, 1)
+        self.assertEqual(book.info('room|MES')['fut_stop_state'], 'working')
+
+    def test_their_stop_through_the_fill_falls_back_to_the_house_stop(self):
+        wb, api, placed, _state = self._broker()
+        book, _notes = self._book_with_position(wb, their_stop=7010.0)
+        book.arm_futures_stop('room|MES')
+        payload = list(placed.values())[0]
+        self.assertEqual(payload['stop_price'], '6975')   # fill - 25
+        texts = [e['text'] for e in book.snapshot()['events']]
+        self.assertTrue(any('house stop' in t for t in texts), texts)
+
+    def test_a_loosened_room_stop_moves_the_broker_stop(self):
+        wb, api, _placed, _state = self._broker()
+        book, _notes = self._book_with_position(wb)
+        book.arm_futures_stop('room|MES')
+        self.assertTrue(book.set_their_stop('room|MES', 6950.0))
+        api.replace_order.assert_called_once()
+        p = book.info('room|MES')
+        self.assertEqual(p['fut_stop_price'], 6950.0)
+        self.assertEqual(p['fut_stop_state'], 'working')
+        self.assertIsNone(book.futures_halt_reason())
+
+    def test_the_halt_clears_when_the_position_finishes(self):
+        import positions
+        wb, _api, _placed, _state = self._broker()
+        book, _notes = self._book_with_position(wb)
+        book.halt_futures('room|MES', 'stop unverified', 'sniperstopX')
+        self.assertIsNotNone(book.futures_halt_reason())
+        book.finish('room|MES', positions.CLOSED, 'closed by hand')
+        self.assertIsNone(book.futures_halt_reason())
+
+    # -- exits -------------------------------------------------------------
+    def _exit_book(self, placed, **over):
+        payload = futures.protective_stop_order(
+            'MESZ6', 'LONG', 1, 7000, 6975, 'sniperstopTEST1')
+        placed['sniperstopTEST1'] = payload
+        info = {'qty': 1, 'direction': 1, 'fut_contract': 'MESZ6',
+                'fut_stop_payload': payload, 'fut_stop_state': 'working'}
+        info.update(over)
+        return self._StubBook(info=info)
+
+    def test_a_close_exits_through_the_stop_never_beside_it(self):
+        import positions
+        wb, api, placed, _state = self._broker()
+        book = self._exit_book(placed)
+        ok, msg = futures.execute(
+            wb, book, {'action': 'CLOSE', 'symbol': 'MES'},
+            'room|MES', lambda _: None, claimed=True)
+        self.assertTrue(ok, msg)
+        api.replace_order.assert_called_once()
+        api.place_order.assert_not_called()      # no second exit beside it
+        self.assertEqual(book.finished,
+                         [('room|MES', positions.CLOSED,
+                           'closed through the protective stop (futures)',
+                           6975.0)])
+
+    def test_a_close_with_an_unverifiable_stop_sends_nothing(self):
+        wb, api, placed, _state = self._broker(stop_symbol='MNQZ6')
+        book = self._exit_book(placed)
+        ok, msg = futures.execute(
+            wb, book, {'action': 'CLOSE', 'symbol': 'MES'},
+            'room|MES', lambda _: None, claimed=True)
+        self.assertFalse(ok)
+        self.assertIn('cannot be verified', msg)
+        api.replace_order.assert_not_called()
+        api.place_order.assert_not_called()
+        self.assertEqual(book.finished, [])
+
+    def test_a_close_when_the_stop_already_filled_just_finishes(self):
+        wb, api, placed, _state = self._broker(stop_status='FILLED')
+        book = self._exit_book(placed)
+        ok, msg = futures.execute(
+            wb, book, {'action': 'CLOSE', 'symbol': 'MES'},
+            'room|MES', lambda _: None, claimed=True)
+        self.assertTrue(ok, msg)
+        api.replace_order.assert_not_called()
+        api.place_order.assert_not_called()
+        self.assertEqual(book.finished[0][3], 6975.0)
+
+    def test_a_close_with_a_cancelled_stop_falls_back_to_market(self):
+        wb, api, placed, _state = self._broker(stop_status='CANCELLED')
+        book = self._exit_book(placed)
+        ok, msg = futures.execute(
+            wb, book, {'action': 'CLOSE', 'symbol': 'MES'},
+            'room|MES', lambda _: None, claimed=True)
+        self.assertTrue(ok, msg)
+        self.assertEqual(api.place_order.call_count, 1)
+        self.assertEqual(len(book.finished), 1)
+
+    # -- restart -----------------------------------------------------------
+    def test_a_restart_reproves_the_stop_and_keeps_the_halt(self):
+        import positions
+        wb, api, placed, _state = self._broker()
+        payload = futures.protective_stop_order(
+            'MESZ6', 'LONG', 1, 7000, 6975, 'sniperstopTEST1')
+        placed['sniperstopTEST1'] = payload
+        data = {'pos': {'room|MES': {
+                    'kind': 'future', 'symbol': 'MES', 'state': 'filled',
+                    'qty': 1, 'direction': 1, 'fill': 7000.0, 'live': True,
+                    'their_stop': 6975.0, 'fut_contract': 'MESZ6',
+                    'fut_entry_cid': 'sniperentryTEST1',
+                    'fut_stop_cid': 'sniperstopTEST1',
+                    'fut_stop_payload': payload,
+                    'fut_stop_state': 'working', 'fut_stop_price': 6975.0,
+                    'fut_stop_fill': 7000.0, 'who': 'room', 'mult': 5.0}},
+                'futures_halt': {'room|MES': {
+                    'reason': 'stop unverified before restart',
+                    'cid': 'sniperstopTEST1', 'at': 1.0}}}
+        timers = []
+
+        class _Timer:
+            def __init__(self, delay, fn, args=()):
+                self.fn, self.args = fn, args
+                self.daemon = False
+                timers.append(self)
+
+            def start(self):
+                pass
+
+        book = positions.Book(wb, lambda _: None)
+        with patch.object(positions.threading, 'Timer', _Timer):
+            self.assertEqual(book.restore_state(data, same_day=True), 1)
+        self.assertIn('before restart', book.futures_halt_reason())
+        self.assertEqual(len(timers), 1)
+        timers[0].fn(*timers[0].args)             # the deferred re-proof
+        api.place_order.assert_not_called()       # verified, not re-placed
+        self.assertEqual(book.info('room|MES')['fut_stop_state'], 'working')
+
+
 if __name__ == '__main__':
     unittest.main()

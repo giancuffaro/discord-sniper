@@ -6748,6 +6748,26 @@ class Handler(BaseHTTPRequestHandler):
                     st = p.get("state")
                 if st != positions.FILLED or int(p.get("qty") or 0) <= 0:
                     continue
+                if p.get("kind") == "future":
+                    # Futures exit through their own path (12/7 wiring):
+                    # the broker protective stop IS the exit. The options
+                    # machinery below reads the OPTIONS account, would
+                    # call this contract flat, and book-close a position
+                    # Webull still holds — stop and all.
+                    try:
+                        import webull_futures as _wf
+                        ok, msg = _wf.execute(
+                            client, book,
+                            {"action": "CLOSE", "symbol": sym,
+                             "direction": ("SHORT" if int(
+                                 p.get("direction") or 1) < 0 else "LONG"),
+                             "kind": "future", "live": want_live},
+                            k, note, claimed=False)
+                    except Exception as e:                  # noqa: BLE001
+                        ok, msg = False, str(e)[:120]
+                    (done if ok else failed).append(
+                        "%s%s %s" % (tag, sym, msg))
+                    continue
                 qty = int(p.get("qty") or 0)
                 bqty = (sum(int(r.get("qty") or 0) for r in rows
                             if _same_contract(p, r))

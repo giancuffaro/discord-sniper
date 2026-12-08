@@ -252,6 +252,14 @@ class FakeBook:
         self.sold.append((key, strike, qty))
         return self.sell_results.get(strike, (True, 1.50))
 
+    def halt_futures(self, key, reason, cid=None):
+        self.halts = getattr(self, "halts", [])
+        self.halts.append((key, reason, cid))
+
+    def arm_futures_stop(self, key):
+        self.armed = getattr(self, "armed", [])
+        self.armed.append(key)
+
 
 class FakeWB:
     def __init__(self, rows):
@@ -285,9 +293,9 @@ def _row(strike, qty=1):
 
 
 class FlattenTests(unittest.TestCase):
-    def _run(self, book, wb):
+    def _run(self, book, wb, sym="SPY"):
         h = bridge.Handler.__new__(bridge.Handler)
-        body = json.dumps({"symbol": "SPY", "live": True}).encode()
+        body = json.dumps({"symbol": sym, "live": True}).encode()
         h.headers = {"Content-Length": str(len(body))}
         h.rfile = io.BytesIO(body)
         captured = {}
@@ -328,6 +336,49 @@ class FlattenTests(unittest.TestCase):
         out = self._run(book, wb)
         self.assertTrue(out["ok"])
         self.assertIn("bid pulled", out["message"])
+
+    def test_a_futures_position_flattens_through_its_broker_stop(self):
+        # 12/7 wiring: the options-account read shows no MES row, which
+        # the options path would read as "proven flat" and book-close a
+        # position Webull still holds. Futures must exit through
+        # webull_futures.execute — replace the resting stop to MARKET.
+        import webull_futures as wf
+        payload = wf.protective_stop_order("MESZ6", "LONG", 1, 7000, 6975,
+                                           "sniperstopFLAT1")
+        p = {"symbol": "MES", "kind": "future", "state": positions.FILLED,
+             "qty": 1, "live": True, "direction": 1, "fill": 7000.0,
+             "fut_contract": "MESZ6", "fut_entry_cid": "sniperentryFLAT1",
+             "fut_stop_payload": payload, "fut_stop_state": "working"}
+        book = FakeBook({"room|MES": p})
+        wb = FakeWB([])
+        wb.futures_account_id = "F1"
+        state = {"replaced": False}
+        api = mock.Mock()
+
+        def detail(account, cid):
+            row = dict(payload, status="SUBMITTED")
+            if state["replaced"]:
+                row = dict(row, order_type="MARKET", status="FILLED",
+                           avg_fill_price="6975.00")
+            return mock.Mock(status_code=200,
+                             **{"json.return_value": {"orders": [row]}})
+
+        def replace(account, orders):
+            state["replaced"] = True
+            return mock.Mock(status_code=200)
+
+        api.get_order_detail.side_effect = detail
+        api.replace_order.side_effect = replace
+        wb.trade = mock.Mock(order_v3=api)
+        with mock.patch.object(wf, "front_month", return_value="MESZ6"):
+            out = self._run(book, wb, sym="MES")
+        self.assertTrue(out["ok"], out)
+        api.replace_order.assert_called_once()
+        api.place_order.assert_not_called()
+        self.assertEqual(book.sold, [])            # options sell never used
+        self.assertEqual(book.dropped, [])
+        self.assertEqual(book.finished,
+                         [("room|MES", positions.CLOSED, 6975.0)])
         self.assertEqual(book.sold, [])
 
     def test_unbooked_broker_row_sold_confirmed(self):

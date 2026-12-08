@@ -248,6 +248,46 @@ class Book:
             {"at": 20.0, "sell": 1, "stop_to": 0.0},    # breakeven
             {"at": 30.0, "sell": 1, "stop_to": 10.0},   # lock +10%
         ]
+        # FUTURES HALT (12/7 protective-stop wiring): key -> {reason, cid,
+        # at}. Set when a futures position's broker protective stop failed
+        # or could not be verified. While any halt stands, webull_futures
+        # refuses new futures entries; exits still run (closing is how a
+        # halt ends). Cleared when the halted position finishes.
+        self.futures_halt = {}
+
+    # -- futures halt ---------------------------------------------------------
+    def halt_futures(self, key, reason, cid=None):
+        """Stop new futures entries until this position is resolved.
+
+        The proof script's failure semantics, made durable: an unverified
+        protective stop means nothing else is sent and the failure is loud
+        (event + trades.log), never a silent unprotected position.
+        """
+        with self._lock:
+            self.futures_halt[key] = {"reason": str(reason), "cid": cid,
+                                      "at": time.time()}
+        self._event(key, "stop-warn", "FUTURES HALT — %s" % reason)
+        self.note("FUTURES HALT  %s — %s" % (key, reason))
+
+    def futures_halt_reason(self):
+        """The standing halt's reason, or None. Halts whose position is
+        gone or finished are pruned — a halt guards a live exposure, and
+        finish() already pops its own; this catches restores."""
+        with self._lock:
+            for k in list(self.futures_halt):
+                p = self._pos.get(k)
+                if p is None or p.get("state") in DONE:
+                    del self.futures_halt[k]
+            if not self.futures_halt:
+                return None
+            return next(iter(self.futures_halt.values()))["reason"]
+
+    def clear_futures_halt(self, key=None):
+        with self._lock:
+            if key is None:
+                self.futures_halt.clear()
+            else:
+                self.futures_halt.pop(key, None)
 
     # -- writing things down --------------------------------------------------
     def _event(self, key, kind, text, qty=None):
@@ -650,6 +690,8 @@ class Book:
                 "wallet": self.wallet(),
                 "table": self.table(),
                 "seq": self._seq,
+                "futures_halt": {k: dict(v)
+                                 for k, v in self.futures_halt.items()},
             }
 
     def holding(self, key):
@@ -724,13 +766,19 @@ class Book:
 
     def set_their_stop(self, key, level):
         """STOPMOVE (8/29): the trader spoke a new stock-level stop; the
-        running underlying watcher reads this field every pass."""
+        running underlying watcher reads this field every pass. For a
+        futures position the broker stop must hear about it too — a
+        loosened level left behind at the broker would exit the trade
+        before the room's new level (12/7 wiring)."""
+        arm = False
         with self._lock:
             p = self._pos.get(key)
             if p is not None:
                 p["their_stop"] = float(level)
-                return True
-        return False
+                arm = p.get("kind") == "future" and p.get("state") == FILLED
+        if arm:
+            self.arm_futures_stop(key)
+        return arm or p is not None
 
     def restart_exposure(self):
         """What a restart would interrupt, for the pre-restart check (8/26):
@@ -937,6 +985,25 @@ class Book:
                                     else (str(ticket.get("stop_child"))
                                           if ticket.get("stop_child") else None)),
                 "bracket_stop": (None if adding else ticket.get("stop_born")),
+                # Futures protective-stop handles (12/7 wiring). The entry
+                # client id is reserved before the send; the broker fill
+                # re-read and the protective stop are built on it. An add
+                # keeps the original entry's handles — and halts at arm
+                # time, because the stop is proven for one contract.
+                "fut_contract": (prev.get("fut_contract") if adding
+                                 else ticket.get("fut_contract")),
+                "fut_entry_cid": (prev.get("fut_entry_cid") if adding
+                                  else ticket.get("fut_entry_cid")),
+                "fut_stop_cid": (prev.get("fut_stop_cid") if adding
+                                 else None),
+                "fut_stop_payload": (prev.get("fut_stop_payload") if adding
+                                     else None),
+                "fut_stop_state": (prev.get("fut_stop_state") if adding
+                                   else None),
+                "fut_stop_price": (prev.get("fut_stop_price") if adding
+                                   else None),
+                "fut_stop_fill": (prev.get("fut_stop_fill") if adding
+                                  else None),
             }
         # Money out of the door the moment the bid is out, not when it fills.
         # It isn't spent yet, but it is promised, and it can't be promised
@@ -2534,6 +2601,320 @@ class Book:
         except Exception:                               # noqa: BLE001
             pass
 
+    # -- the futures protective stop (12/7 wiring) ----------------------------
+    def arm_futures_stop(self, key, fill=None):
+        """Place, verify, or move the broker protective stop on a filled
+        futures position — the live half of what futures_protection_proof.py
+        proved. Called on fill (_arm_stop), on a room stop-move
+        (set_their_stop), after a partial trim, and after a restart.
+
+        The contract, in order: the entry fill is re-read from the broker
+        by the exact client id reserved before the send; the stop payload
+        is written on the record BEFORE it is submitted (a crash mid-submit
+        still knows the id to inspect); submission is verified by re-read;
+        and any failure halts futures entries loudly instead of leaving
+        the position silently unprotected. A dry-run (sim) position sends
+        nothing and keeps the old book-only behaviour; a position with no
+        bot entry order (his hand trade, an adoption) is never handed a
+        stop it didn't ask for (the 8/18 rule).
+        """
+        import webull_futures as wf
+        with self._lock:
+            pf = self._pos.get(key)
+            if not pf or pf.get("kind") != "future" \
+                    or pf.get("state") != FILLED:
+                return
+            sym = str(pf.get("symbol") or "").upper()
+            # A MARKET entry has no price at order time, so webull_futures
+            # cannot build the 25/50 bracket there and this position would
+            # otherwise run with no stop at all. Born here instead, off the
+            # actual fill, with the same house numbers a room that posts no
+            # stop already gets. (9/13, found building the index mirror.)
+            _fill0 = fill if fill else pf.get("fill")
+            if pf.get("their_stop") is None and _fill0:
+                _d = 1 if int(pf.get("direction") or 1) >= 0 else -1
+                pf["their_stop"] = float(_fill0) - _d * wf.FUT_STOP_PTS
+                if pf.get("their_target") is None:
+                    pf["their_target"] = float(_fill0) + _d * wf.FUT_TARGET_PTS
+            snap = dict(pf)
+        if self._sim(snap):
+            with self._lock:
+                pf = self._pos.get(key)
+                if pf is not None:
+                    pf["stop"] = pf.get("their_stop")
+            self._event(key, "stop-set",
+                        "%s — running their stop%s; exits fire on their "
+                        "calls" % (sym,
+                                   "" if not snap.get("their_stop")
+                                   else " at %g" % float(snap["their_stop"])))
+            return
+        entry_cid = snap.get("fut_entry_cid")
+        if not entry_cid:
+            with self._lock:
+                pf = self._pos.get(key)
+                if pf is not None:
+                    pf["stop"] = pf.get("their_stop")
+            self._event(key, "stop-set",
+                        "%s — no broker stop: no bot entry order on this "
+                        "position (hand trade or adopted); exits fire on "
+                        "their calls" % sym)
+            return
+        wb = self._wbfor(snap)
+        if wb is None:
+            self.halt_futures(
+                key, "%s is filled but no broker client is connected to "
+                "place its protective stop — it is running unprotected"
+                % sym, entry_cid)
+            return
+        payload = snap.get("fut_stop_payload")
+        if payload:
+            self._futures_stop_existing(key, wb, snap, payload)
+        else:
+            # A restored position is unverified until the broker confirms
+            # it is still held; a fresh stop on a flat account would open
+            # the reverse position, so that path must prove the holding.
+            self._futures_stop_fresh(
+                key, wb, snap, prove_held=bool(snap.get("unverified")))
+
+    def _desired_futures_stop(self, snap, fill_px):
+        """(stop price, fell_back) — their level tick-snapped when it sits
+        on the right side of the broker fill, else the house 25 points.
+        Theirs wins (his call), but a level the fill already crossed
+        cannot rest at the broker; the fallback is said out loud."""
+        import webull_futures as wf
+        d = 1 if int(snap.get("direction") or 1) >= 0 else -1
+        house = round(float(fill_px) - d * wf.FUT_STOP_PTS, 2)
+        their = snap.get("their_stop")
+        if their is None:
+            return house, False
+        tick = wf.FUT_SPECS.get(str(snap.get("symbol") or "").upper(),
+                                {}).get("tick", 0.25)
+        snapped = round(round(float(their) / tick) * tick, 2)
+        if (d > 0 and snapped < fill_px) or (d < 0 and snapped > fill_px):
+            return snapped, False
+        return house, True
+
+    def _futures_stop_fresh(self, key, wb, snap, prove_held=False):
+        import webull_futures as wf
+        sym = str(snap.get("symbol") or "").upper()
+        contract = snap.get("fut_contract")
+        entry_cid = snap.get("fut_entry_cid")
+        if not contract:
+            self.halt_futures(
+                key, "%s has no contract recorded to protect — close it "
+                "by hand" % sym, entry_cid)
+            return
+        if int(snap.get("qty") or 0) != 1:
+            self.halt_futures(
+                key, "%s holds %d contracts; the protective stop is "
+                "proven for one — close it by hand"
+                % (sym, int(snap.get("qty") or 0)), entry_cid)
+            return
+        d = 1 if int(snap.get("direction") or 1) >= 0 else -1
+        if prove_held:
+            # The entry fill is old news on this path (a cancelled stop, a
+            # restart): the broker must show the contract still held, or
+            # the new stop would sit on a flat account and open the
+            # reverse position when it fires.
+            held_ok = False
+            try:
+                rows = wb.futures_positions() \
+                    if hasattr(wb, "futures_positions") else None
+            except Exception:                               # noqa: BLE001
+                rows = None
+            for r in (rows or []):
+                if str((r or {}).get("symbol") or "").upper() != contract:
+                    continue
+                try:
+                    q = int(float(r.get("qty") or 0))
+                except (TypeError, ValueError):
+                    continue
+                if q == d:
+                    held_ok = True
+            if not held_ok:
+                self.halt_futures(
+                    key,
+                    "the broker does not show %s held, so no new "
+                    "protective stop was placed — check Webull; if you "
+                    "closed it by hand, the book's next exit reconciles "
+                    "it" % contract, entry_cid)
+                return
+        try:
+            fill_px = wf.confirmed_entry_fill(
+                wb, entry_cid, contract, "BUY" if d > 0 else "SELL")
+        except wf.FuturesRefused as e:
+            self.halt_futures(key, str(e), entry_cid)
+            return
+        stop_px, fell_back = self._desired_futures_stop(snap, fill_px)
+        stop_cid = wf._new_client_id("sniperstop")
+        try:
+            payload = wf.protective_stop_order(
+                contract, "LONG" if d > 0 else "SHORT", 1, fill_px,
+                stop_px, stop_cid)
+        except wf.FuturesRefused as e:
+            self.halt_futures(key, str(e), entry_cid)
+            return
+        # Reserve durably BEFORE the submit: the payload and its client id
+        # go on the record (and out through the event/save path) first, so
+        # a crash between here and the broker's answer still knows exactly
+        # which order to inspect — and never places a second one blind.
+        with self._lock:
+            pf = self._pos.get(key)
+            if not pf or pf.get("state") != FILLED:
+                return
+            pf["fut_stop_cid"] = stop_cid
+            pf["fut_stop_payload"] = payload
+            pf["fut_stop_state"] = "placing"
+            pf["fut_stop_price"] = stop_px
+            pf["fut_stop_fill"] = fill_px
+            pf["stop"] = stop_px
+        self._event(key, "stop-set",
+                    "%s — placing protective stop %s at %g on the "
+                    "broker-confirmed fill %g" % (sym, stop_cid, stop_px,
+                                                   fill_px))
+        try:
+            wf.submit_protective_stop(wb, payload)
+        except wf.FuturesRefused as e:
+            with self._lock:
+                pf = self._pos.get(key)
+                if pf is not None:
+                    pf["fut_stop_state"] = "failed"
+            self.halt_futures(
+                key,
+                "protective stop %s was not verified at Webull (%s) — %s "
+                "is holding %s with NO broker stop. Close it by hand in "
+                "Webull now; futures entries stay halted until this "
+                "position is closed." % (stop_cid, e, sym, contract),
+                stop_cid)
+            return
+        with self._lock:
+            pf = self._pos.get(key)
+            if pf is not None:
+                pf["fut_stop_state"] = "working"
+        self._event(key, "stop-set",
+                    "%s — protective stop resting at Webull at %g (GTC, "
+                    "%s); it survives this program dying"
+                    % (sym, stop_px, stop_cid))
+        if fell_back:
+            self._event(key, "stop-warn",
+                        "%s — their stop %g was through the fill %g, so "
+                        "the house stop %g (%g pts) is the one resting"
+                        % (sym, float(snap.get("their_stop") or 0),
+                           fill_px, stop_px, wf.FUT_STOP_PTS))
+
+    def _futures_stop_existing(self, key, wb, snap, payload):
+        import webull_futures as wf
+        sym = str(snap.get("symbol") or "").upper()
+        cid = payload.get("client_order_id")
+        try:
+            status, _px = wf.protective_stop_detail(wb, payload,
+                                                    allow_market=True)
+        except wf.FuturesRefused as e:
+            # Never place a second stop beside one that might be live.
+            self.halt_futures(
+                key,
+                "protective stop %s cannot be verified at Webull (%s) — "
+                "nothing else was sent. Check it in Webull Orders; if "
+                "it is not working, close %s by hand."
+                % (cid, e, sym), cid)
+            return
+        if status == "FILLED":
+            with self._lock:
+                pf = self._pos.get(key)
+                if pf is not None:
+                    pf["fut_stop_state"] = "filled"
+            self._event(key, "stop-warn",
+                        "%s — the protective stop already filled at "
+                        "Webull; the position is flat there and the next "
+                        "exit closes the book" % sym)
+            return
+        if status == "CANCELLED":
+            with self._lock:
+                pf = self._pos.get(key)
+                if pf is not None:
+                    pf["fut_stop_state"] = "cancelled"
+                    pf["fut_stop_payload"] = None
+                    pf["fut_stop_cid"] = None
+                snap = dict(pf) if pf else snap
+            # A cancelled stop is old news too: prove the holding before
+            # placing a new one (he may have closed by hand).
+            self._futures_stop_fresh(key, wb, snap, prove_held=True)
+            return
+        if status not in ("PENDING", "SUBMITTED"):
+            self.halt_futures(
+                key,
+                "protective stop %s reads %s at Webull — not a state a "
+                "working stop should be in; check it in Webull Orders"
+                % (cid, status or "unknown"), cid)
+            return
+        if int(snap.get("qty") or 0) != 1:
+            self.halt_futures(
+                key, "%s holds %d contracts but its protective stop "
+                "covers one — close it by hand"
+                % (sym, int(snap.get("qty") or 0)), cid)
+            return
+        resting = float(payload["stop_price"])
+        fill_px = snap.get("fut_stop_fill") or snap.get("fill")
+        desired, _fb = self._desired_futures_stop(snap, float(fill_px)) \
+            if fill_px else (resting, False)
+        d = 1 if int(snap.get("direction") or 1) >= 0 else -1
+        if desired == resting:
+            with self._lock:
+                pf = self._pos.get(key)
+                if pf is not None:
+                    pf["fut_stop_state"] = "working"
+                    pf["stop"] = resting
+            self._event(key, "stop-set",
+                        "%s — protective stop already resting at Webull "
+                        "at %g" % (sym, resting))
+            return
+        tighter = desired > resting if d > 0 else desired < resting
+        if tighter:
+            # The broker stop is the floor; the tighter level runs on
+            # this PC and exits THROUGH the broker stop when it fires.
+            with self._lock:
+                pf = self._pos.get(key)
+                if pf is not None:
+                    pf["fut_stop_state"] = "working"
+                    pf["stop"] = desired
+            self._event(key, "stop-set",
+                        "%s — broker stop rests at %g; the tighter %g "
+                        "runs on this PC and exits through it"
+                        % (sym, resting, desired))
+            return
+        # Their level loosened past the resting stop: move the broker
+        # stop, or it would exit the trade before the room's level.
+        try:
+            new_payload = wf.move_protective_stop(wb, payload, desired)
+        except wf.FuturesRefused as e:
+            if "still resting" in str(e):
+                with self._lock:
+                    pf = self._pos.get(key)
+                    if pf is not None:
+                        pf["fut_stop_state"] = "working"
+                        pf["stop"] = resting
+                self._event(key, "stop-warn",
+                            "%s — could not move the broker stop to %g; "
+                            "it still rests at %g (tighter), so the trade "
+                            "exits there" % (sym, desired, resting))
+                return
+            self.halt_futures(
+                key,
+                "moving protective stop %s to %g could not be verified "
+                "(%s) — check it in Webull Orders before trusting it"
+                % (cid, desired, e), cid)
+            return
+        with self._lock:
+            pf = self._pos.get(key)
+            if pf is not None:
+                pf["fut_stop_payload"] = new_payload
+                pf["fut_stop_price"] = desired
+                pf["fut_stop_state"] = "working"
+                pf["stop"] = desired
+        self._event(key, "stop-set",
+                    "%s — protective stop moved to %g at Webull (their "
+                    "looser level)" % (sym, desired))
+
     def _arm_stop(self, key, side, strike, expiry, qty, fill):
         """Both halves of it. The resting order first, because that's the one
         that survives this program dying; the watchdog second, because that's
@@ -2546,31 +2927,11 @@ class Book:
             or key.split("|")[1]
         with self._lock:
             pf = self._pos.get(key)
-            if pf and pf.get("kind") == "future":
-                # A futures trade runs on THEIR stop, written on the record.
-                # There's no options-style resting stop to place and, until
-                # the futures data subscription exists, no quote feed for a
-                # watchdog to poll — so the book says plainly what's guarding
-                # it: his level, acted on when the room says so.
-                #
-                # A MARKET entry has no price at order time, so webull_futures
-                # cannot build the 25/50 bracket there and this position would
-                # otherwise run with no stop at all. Born here instead, off the
-                # actual fill, with the same house numbers a room that posts no
-                # stop already gets. (9/13, found building the index mirror.)
-                if pf.get("their_stop") is None and fill:
-                    from webull_futures import FUT_STOP_PTS, FUT_TARGET_PTS
-                    _d = 1 if int(pf.get("direction") or 1) >= 0 else -1
-                    pf["their_stop"] = float(fill) - _d * FUT_STOP_PTS
-                    if pf.get("their_target") is None:
-                        pf["their_target"] = float(fill) + _d * FUT_TARGET_PTS
-                pf["stop"] = pf.get("their_stop")
-                self._event(key, "stop-set",
-                            "%s — running their stop%s; exits fire on their "
-                            "calls" % (sym,
-                                       "" if not pf.get("their_stop")
-                                       else " at %g" % float(pf["their_stop"])))
-                return
+            is_fut = bool(pf and pf.get("kind") == "future")
+        if is_fut:
+            # Broker I/O — outside the lock, like the options path below.
+            self.arm_futures_stop(key, fill)
+            return
         # A position Webull keeps refusing to sell must not be re-armed on
         # every adoption pass — that was the 8/12 loop (fail, adopt, arm,
         # fail...). It stays in the book and visible; it just stops pretending
@@ -4303,6 +4664,9 @@ class Book:
             p.update(state=state, closing=False, qty=0, closed_at=time.time(),
                      closed_why=str(why or ""))
             p.pop("pulled_stop", None)      # the exit happened; nothing to put back
+            # A finished futures position ends its halt (12/7 wiring): the
+            # exposure the halt was guarding no longer exists.
+            self.futures_halt.pop(key, None)
 
         money = ""
         _recorded = False
@@ -4590,6 +4954,8 @@ class Book:
                     keep[k] = q
             return {"pos": keep,
                     "archive": [dict(a) for a in self._archive],
+                    "futures_halt": {k: dict(v) for k, v
+                                     in self.futures_halt.items()},
                     "wallet": {"cash": self.cash, "realised": self.realised,
                                "realised_assumed": self.realised_assumed,
                                "wins": self.wins, "losses": self.losses,
@@ -4684,6 +5050,29 @@ class Book:
         if n:
             self.note("RESTORED %d position(s) from the last run — swings "
                       "survive a restart now" % n)
+        # Futures halts survive the restart too (12/7 wiring): a halt is
+        # a safety state, not a scoreboard number, so it loads whether or
+        # not the day rolled over.
+        _halt = data.get("futures_halt")
+        if isinstance(_halt, dict):
+            with self._lock:
+                for _k, _v in _halt.items():
+                    if isinstance(_v, dict) and _v.get("reason"):
+                        self.futures_halt[_k] = dict(_v)
+        # And restored futures stops re-prove themselves: a working stop
+        # gets its status re-read, anything unproven halts entries rather
+        # than placing a stop on an unconfirmed holding. Deferred a few
+        # seconds so the bridge finishes wiring the broker resolver first.
+        _rearm = []
+        with self._lock:
+            for _k, _p in self._pos.items():
+                if _p.get("kind") == "future" and _p.get("fut_entry_cid") \
+                        and _p.get("state") == FILLED:
+                    _rearm.append(_k)
+        for _k in _rearm:
+            _t = threading.Timer(5.0, self.arm_futures_stop, args=(_k,))
+            _t.daemon = True
+            _t.start()
         return n
 
     def new_day(self):

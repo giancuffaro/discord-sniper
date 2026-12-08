@@ -20,6 +20,15 @@ Deliberate choices, written down so they're not rediscovered the hard way:
   - The front-month contract is resolved from the SDK's instrument list and
     nearest expiry. If that can't be worked out with certainty, refuse —
     trading the wrong month is a real position in the wrong thing.
+  - Every live entry carries a broker-side protective stop (12/7 wiring):
+    the entry goes out under a client order id reserved before the send,
+    the fill is re-read from the broker by that exact id, and only then is
+    a GTC STOP_LOSS submitted and verified by re-read (positions.Book
+    .arm_futures_stop drives it). Webull has no OCO for futures, so the
+    stop is a separate order placed AFTER the fill; if it cannot be
+    verified, futures entries HALT (Book.futures_halt) and nothing else is
+    sent — a position is never silently left unprotected. Exits go
+    THROUGH that stop (replace to MARKET), never beside it.
 """
 
 import hashlib
@@ -494,19 +503,121 @@ def _stop_api(wb):
     return account, api
 
 
+def _new_client_id(prefix):
+    """A durable client order id, reserved BEFORE the send (<=32 alnum).
+
+    The client id is the only handle on an order whose response was
+    ambiguous, so the live path reserves entry and stop ids up front and
+    writes them on the book record before anything is submitted — the same
+    discipline futures_protection_proof.py proved with.
+    """
+    return "%s%s%s" % (prefix, datetime.utcnow().strftime("%y%m%d%H%M%S"),
+                       os.urandom(2).hex())
+
+
+def _detail_row(api, account, cid):
+    """This exact order as the broker describes it, or None. Never a list
+    scan: an order is looked up by the id reserved for it."""
+    try:
+        detail = api.get_order_detail(account, cid)
+        if getattr(detail, "status_code", None) != 200:
+            return None
+        data = detail.json()
+    except Exception:                                       # noqa: BLE001
+        return None
+    rows = data.get("orders") if isinstance(data, dict) else None
+    row = rows[0] if isinstance(rows, list) and len(rows) == 1 else data
+    return row if isinstance(row, dict) else None
+
+
+def _row_num(row, *names):
+    for n in names:
+        v = row.get(n)
+        if v not in (None, "", "0", 0):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+_ENTRY_DEAD = ("CANCEL", "REJECT", "FAIL", "EXPIR")
+
+
+def confirmed_entry_fill(wb, entry_cid, contract, side, wait_s=20.0,
+                         poll_s=2.5):
+    """The broker-confirmed fill price for THIS entry order, or a refusal.
+
+    The protective stop may only be built on a fill the broker itself
+    reported: exact client id, exact contract, exact side, one contract,
+    a real average price. Anything else — a mismatch, a dead order, a read
+    that never settles — raises FuturesRefused and the caller halts. A stop
+    computed off an assumed fill can sit on the wrong side of the real one.
+    Polls briefly because a just-filled order can take seconds to report;
+    the deadline is short because the fill watcher already saw FILLED.
+    """
+    import time
+    account, api = _stop_api(wb)
+    contract = str(contract or "").upper()
+    side = str(side or "").upper()
+    end = time.time() + float(wait_s)
+    last = "unknown"
+    while True:
+        row = _detail_row(api, account, entry_cid)
+        if row is not None:
+            last = str(row.get("status") or "").upper() or "unknown"
+            if str(row.get("client_order_id") or "") != str(entry_cid) \
+                    or str(row.get("symbol") or "").upper() != contract \
+                    or str(row.get("side") or "").upper() != side:
+                raise FuturesRefused(
+                    "entry %s reads back as %s %s, not %s %s — the fill "
+                    "cannot be proven, so no stop was placed"
+                    % (entry_cid, row.get("side"), row.get("symbol"),
+                       side, contract))
+            if "FILL" in last and "PART" not in last:
+                qty = _row_num(row, "filled_quantity", "filledQuantity",
+                               "quantity", "total_quantity")
+                px = _row_num(row, "avg_fill_price", "avgFillPrice",
+                              "filled_avg_price", "average_price",
+                              "avg_price", "filled_price", "price")
+                if qty is not None and int(qty) != 1:
+                    raise FuturesRefused(
+                        "entry %s filled %g contracts, not 1 — no stop "
+                        "was placed on an unproven size" % (entry_cid, qty))
+                if not px:
+                    raise FuturesRefused(
+                        "entry %s is FILLED but the broker gave no fill "
+                        "price — no stop was placed" % entry_cid)
+                return float(px)
+            if any(k in last for k in _ENTRY_DEAD):
+                raise FuturesRefused(
+                    "entry %s is %s at the broker — the book and the "
+                    "broker disagree about this fill" % (entry_cid, last))
+        if time.time() >= end:
+            raise FuturesRefused(
+                "entry %s never read back FILLED (last status: %s) — "
+                "no stop was placed on an unconfirmed fill"
+                % (entry_cid, last))
+        time.sleep(float(poll_s))
+
+
 def protective_stop_status(wb, payload, allow_market=False):
     """The exact order's broker status, or a refusal; never guess from a list."""
+    return protective_stop_detail(wb, payload, allow_market=allow_market)[0]
+
+
+def protective_stop_detail(wb, payload, allow_market=False):
+    """(status, avg_fill_price) for this exact stop order, or a refusal.
+
+    Same exact-match validation as protective_stop_status — the price is
+    only ever read off a row that already proved it IS this order.
+    """
     account, api = _stop_api(wb)
     cid = payload['client_order_id']
     try:
-        detail = api.get_order_detail(account, cid)
-        if getattr(detail, 'status_code', None) != 200:
+        row = _detail_row(api, account, cid)
+        if row is None:
             raise ValueError('detail unavailable')
-        data = detail.json()
-        rows = data.get('orders') if isinstance(data, dict) else None
-        row = rows[0] if isinstance(rows, list) and len(rows) == 1 else data
-        if not isinstance(row, dict):
-            raise ValueError('detail missing')
         otype = str(row.get('order_type') or '')
         if (str(row.get('client_order_id')) != cid
                 or str(row.get('symbol')) != payload['symbol']
@@ -516,7 +627,13 @@ def protective_stop_status(wb, payload, allow_market=False):
                     and str(row.get('stop_price')) != payload['stop_price'])
                 or str(row.get('quantity')) != payload['quantity']):
             raise ValueError('detail does not match the protective stop')
-        return str(row.get('status') or '').upper()
+        status = str(row.get('status') or '').upper()
+        px = _row_num(row, "avg_fill_price", "avgFillPrice",
+                      "filled_avg_price", "average_price", "avg_price",
+                      "filled_price", "price")
+        return status, px
+    except FuturesRefused:
+        raise
     except Exception as exc:
         raise FuturesRefused('protective stop unverified; inspect exact client ID at broker') from exc
 
@@ -527,8 +644,9 @@ def submit_protective_stop(wb, payload):
     Never probe alternate submit methods after an ambiguous response: the
     first request may already have created a working stop. The client ID is
     caller-supplied and must be durably reserved before invoking this method.
-    Its one live caller is futures_protection_proof.py — the supervised one-lot
-    run that writes the proof the entry gate reads.
+    Live callers: futures_protection_proof.py (the supervised one-lot run
+    that writes the proof the entry gate reads) and positions.Book
+    .arm_futures_stop (the live entry path, on a broker-confirmed fill).
     """
     account, api = _stop_api(wb)
     try:
@@ -584,6 +702,89 @@ def request_exit_through_stop(wb, payload):
     return 'replace_requested'
 
 
+def move_protective_stop(wb, payload, new_stop):
+    """Move a working stop to a new price in place (same client id).
+
+    Used when the room loosens their stop past the resting broker stop —
+    leaving the old, tighter stop in place would exit the trade before the
+    room's level. The replace is verified by re-read. Failure keeps the
+    OLD stop whenever the broker still shows it working (tighter is the
+    fail-safe direction) and says so in the refusal text ("still resting");
+    anything unverifiable raises the unverified refusal and the caller
+    halts. Returns the new payload on a verified move.
+    """
+    account, api = _stop_api(wb)
+    cid = payload['client_order_id']
+    new_payload = dict(payload)
+    new_payload['stop_price'] = ('%.2f' % float(new_stop)).rstrip('0').rstrip('.')
+    try:
+        api.replace_order(account, [{
+            'client_order_id': cid, 'order_type': 'STOP_LOSS',
+            'stop_price': new_payload['stop_price'],
+            'quantity': payload['quantity']}])
+    except Exception as exc:
+        try:
+            old_status = protective_stop_status(wb, payload)
+        except FuturesRefused:
+            raise FuturesRefused(
+                'protective stop move unverified; inspect exact client ID '
+                'at broker') from exc
+        if old_status in ('PENDING', 'SUBMITTED'):
+            raise FuturesRefused(
+                'protective stop move refused; the old stop is still '
+                'resting at %s' % payload['stop_price']) from exc
+        raise FuturesRefused(
+            'protective stop move unverified; inspect exact client ID at '
+            'broker') from exc
+    try:
+        status = protective_stop_status(wb, new_payload)
+    except FuturesRefused:
+        # The move may have taken and the read may have failed, or the old
+        # stop may still be the one resting. Only a verified old stop is a
+        # safe place to land; anything else is unverified.
+        try:
+            old_status = protective_stop_status(wb, payload)
+        except FuturesRefused:
+            raise FuturesRefused(
+                'protective stop move unverified; inspect exact client ID '
+                'at broker') from None
+        if old_status in ('PENDING', 'SUBMITTED'):
+            raise FuturesRefused(
+                'protective stop move refused; the old stop is still '
+                'resting at %s' % payload['stop_price']) from None
+        raise FuturesRefused(
+            'protective stop move unverified; inspect exact client ID at '
+            'broker') from None
+    if status not in ('PENDING', 'SUBMITTED'):
+        raise FuturesRefused('protective stop is not working at broker')
+    return new_payload
+
+
+def await_stop_exit(wb, payload, wait_s=12.0, poll_s=2.5):
+    """(status, avg_price) after a stop-to-market replace, polled briefly.
+
+    A MARKET order on a live micro fills in seconds; the caller finishes
+    the book only on a FILLED read. A read that never settles returns
+    ("UNVERIFIED", None) — the caller treats that as an unconfirmed exit,
+    never as a confirmed one.
+    """
+    import time
+    end = time.time() + float(wait_s)
+    status, px = "UNVERIFIED", None
+    while True:
+        try:
+            status, px = protective_stop_detail(wb, payload,
+                                                allow_market=True)
+        except FuturesRefused:
+            status, px = "UNVERIFIED", None
+        if status in ("FILLED", "CANCELLED", "REJECTED", "EXPIRED",
+                      "FAILED"):
+            return status, px
+        if time.time() >= end:
+            return status, px
+        time.sleep(float(poll_s))
+
+
 def execute(wb, book, order, key, note, claimed=False):
     """The whole live futures path: entry, trim, or close. Returns (ok, msg).
     Sizing is pinned to one contract on purpose — see the file docstring.
@@ -612,6 +813,20 @@ def execute(wb, book, order, key, note, claimed=False):
         if not _ready:
             return False, ("Webull futures entry held: %s; no order was sent"
                            % _why)
+        # A halted book (an earlier trade's protective stop failed or could
+        # not be verified at the broker) takes no new entries until that
+        # position is closed and the halt clears. Exits are never blocked
+        # by the halt — closing is how the halt ends.
+        _halt = book.futures_halt_reason() if book is not None else None
+        if _halt:
+            return False, ("Webull futures entry held: futures entries are "
+                           "halted — %s; no order was sent" % _halt)
+        if book is None:
+            # Without the book there is nowhere to reserve the entry id or
+            # arm the stop on fill — an entry here would run unprotected.
+            return False, ("Webull futures entry held: no position book to "
+                           "protect the fill with a broker stop; no order "
+                           "was sent")
     contract = front_month(wb, sym)
 
     if action == "OPEN":
@@ -627,7 +842,10 @@ def execute(wb, book, order, key, note, claimed=False):
         if order.get("their_stop") is None or order.get("their_target") is None:
             _sl = "theirs" if order.get("their_stop") is not None                 else "yours (%g pts)" % FUT_STOP_PTS
             _tl = "theirs" if order.get("their_target") is not None                 else "yours (%g pts)" % FUT_TARGET_PTS
-            note("FUTURES  %s planned levels (NOT broker orders): stop %g (%s), target %g (%s)"
+            note("FUTURES  %s planned levels: stop %g (%s) — rests at Webull "
+                 "once the fill confirms; target %g (%s) — book-managed, no "
+                 "broker order (a resting target beside the stop could "
+                 "reverse the position)"
                  % (sym, stop_px, _sl, target_px, _tl))
         # THE ENTRY MUST CLEAR THE STOP. See _entry_clears_stop — the
         # round-number snap above can land the entry exactly ON the caller's
@@ -642,7 +860,18 @@ def execute(wb, book, order, key, note, claimed=False):
             note("FUTURES  " + _m)
             return (False, _m)
         order = dict(order, their_stop=stop_px, their_target=target_px)
-        oid = _place(wb, contract, side, 1, entry_px)
+        # Reserve the entry's client id BEFORE the send and write it on the
+        # book record: the fill re-read — and therefore the protective
+        # stop — is built on this exact id, and it is the id to look for
+        # at Webull if the send's answer is ambiguous.
+        entry_cid = _new_client_id("sniperentry")
+        try:
+            oid = _place(wb, contract, side, 1, entry_px,
+                         client_order_id=entry_cid)
+        except FuturesRefused as e:
+            raise FuturesRefused(
+                "%s (entry client id %s — check Webull Orders for it "
+                "before retrying)" % (e, entry_cid)) from e
         note("FUTURES  ORDER IN %s %s x1 (%s) @ %s, stop %s target %s"
              % (side, contract, oid, entry_px, stop_px, target_px))
         if book is not None:
@@ -651,10 +880,15 @@ def execute(wb, book, order, key, note, claimed=False):
             order["mult"] = FUT_MULT.get(sym, 1.0)
             book.entry_sent(order, {"order_id": oid, "occ": None,
                                     "limit": entry_px,
-                                    "bid": None, "ask": None, "qty": 1})
-        return True, ("futures order in: %s %s, one contract. Their stop is "
-                      "%s — watch it, the room's calls are the stop for now."
-                      % (side, contract, order.get("their_stop") or "unposted"))
+                                    "bid": None, "ask": None, "qty": 1,
+                                    "fut_contract": contract,
+                                    "fut_entry_cid": entry_cid})
+        return True, ("futures order in: %s %s, one contract. Protective "
+                      "stop %s rests at Webull as soon as the fill "
+                      "confirms."
+                      % (side, contract,
+                         ("at %g" % stop_px) if stop_px is not None
+                         else "%g pts from the fill" % FUT_STOP_PTS))
 
     if action in ("TRIM", "CLOSE"):
         p = (book.info(key) if book is not None else None) or {}
@@ -664,17 +898,143 @@ def execute(wb, book, order, key, note, claimed=False):
         n = held if action == "CLOSE" else 1
         # Closing a short means buying back.
         side = "BUY" if int(p.get("direction") or 1) < 0 else "SELL"
-        oid = _place(wb, contract, side, n)
-        note("FUTURES  %s %s x%d (%s)" % (side, contract, n, oid))
+        # Exit on the contract actually held, not whatever month is front
+        # now — after a roll those differ, and selling the new month beside
+        # a stop on the old one is two positions, not an exit.
+        held_contract = p.get("fut_contract") or contract
+        # A resting broker stop IS the exit. A market order beside it fills
+        # now and the stop fires later, opening the reverse position — so
+        # any position carrying a stop payload exits through it.
+        payload = p.get("fut_stop_payload")
+        if payload and p.get("fut_stop_state") in ("placing", "working",
+                                                   "failed", "filled"):
+            return _exit_through_stop(wb, book, key, claimed, action, n,
+                                      held, held_contract, side, payload,
+                                      note)
+        oid = _place(wb, held_contract, side, n)
+        note("FUTURES  %s %s x%d (%s)" % (side, held_contract, n, oid))
         if book is not None:
             if action == "CLOSE" and (claimed or book.claim(key)):
                 book.finish(key, positions.CLOSED,
                             "closed on their call (futures)", price=None)
             elif action == "TRIM":
                 book.trim(key, n, None, "their trim (futures) —")
-        return True, "futures %s sent: %s x%d" % (action.lower(), contract, n)
+        return True, "futures %s sent: %s x%d" % (action.lower(),
+                                                  held_contract, n)
 
     return False, "nothing to do for futures action %r" % action
+
+
+def _finish_futures_exit(book, key, claimed, why, price):
+    if book is not None and (claimed or book.claim(key)):
+        book.finish(key, positions.CLOSED, why, price=price)
+
+
+def _exit_through_stop(wb, book, key, claimed, action, n, held, contract,
+                       side, payload, note):
+    """Exit a futures position whose broker protective stop is (or may be)
+    resting. The stop is replaced to MARKET and the book finishes only on
+    a FILLED re-read of that exact order. Anything unverifiable sends
+    nothing: a second exit beside a live stop could reverse the position,
+    which is worse than a late one."""
+    cid = payload.get("client_order_id")
+    try:
+        status, px = protective_stop_detail(wb, payload, allow_market=True)
+    except FuturesRefused:
+        return False, ("futures %s held: the protective stop (%s) cannot "
+                       "be verified at Webull, so nothing was sent — a "
+                       "second exit beside a live stop could reverse the "
+                       "position. Check the stop in Webull Orders; if it "
+                       "is not working, close by hand."
+                       % (action.lower(), cid))
+    if status == "FILLED":
+        _finish_futures_exit(book, key, claimed,
+                             "protective stop filled at Webull (futures)",
+                             px)
+        return True, ("futures %s: the protective stop already filled — "
+                      "you're flat" % action.lower())
+    if status in ("PENDING", "SUBMITTED"):
+        if n < held:
+            # Partial trim: pull the stop first (confirmed CANCELLED),
+            # sell, then re-arm on the remainder. Unreachable while
+            # entries pin one contract; kept correct for the day sizing
+            # grows.
+            try:
+                outcome = cancel_protective_stop(wb, payload)
+            except FuturesRefused as e:
+                return False, "futures trim not sent: %s" % e
+            if outcome == "filled":
+                try:
+                    _s, px = protective_stop_detail(wb, payload,
+                                                   allow_market=True)
+                except FuturesRefused:
+                    px = None
+                _finish_futures_exit(
+                    book, key, claimed,
+                    "protective stop filled at Webull (futures)", px)
+                return True, ("futures trim: the protective stop filled "
+                              "first — you're flat")
+            oid = _place(wb, contract, side, n)
+            note("FUTURES  %s %s x%d (%s)" % (side, contract, n, oid))
+            if book is not None:
+                book.trim(key, n, None, "their trim (futures) —")
+                book.arm_futures_stop(key)
+            return True, ("futures trim sent: %s x%d; stop re-armed on "
+                          "the rest" % (contract, n))
+        try:
+            outcome = request_exit_through_stop(wb, payload)
+        except FuturesRefused as e:
+            return False, "futures %s not sent: %s" % (action.lower(), e)
+        if outcome == "filled":
+            try:
+                status, px = protective_stop_detail(wb, payload,
+                                                   allow_market=True)
+            except FuturesRefused:
+                status, px = "UNVERIFIED", None
+        else:
+            status, px = await_stop_exit(wb, payload)
+        if status == "FILLED":
+            _finish_futures_exit(
+                book, key, claimed,
+                "closed through the protective stop (futures)", px)
+            return True, ("futures %s filled through the stop: %s"
+                          % (action.lower(), contract))
+        if status in ("CANCELLED", "REJECTED", "EXPIRED", "FAILED"):
+            if book is not None:
+                book.halt_futures(
+                    key,
+                    "the exit order (%s) is %s at Webull and the "
+                    "protective stop is gone — %s is still held with NO "
+                    "stop; close it by hand" % (cid, status, contract),
+                    cid)
+            return False, ("futures %s failed: the exit order is %s at "
+                           "Webull and the stop is gone — you are still "
+                           "holding %s with NO stop. Close it by hand now."
+                           % (action.lower(), status, contract))
+        # Still working, or the read never settled: the market order is in
+        # flight. The position stays open in the book — a later exit
+        # re-reads this order and finishes it — and entries halt until it
+        # resolves, so nothing new opens on top of an uncertain flat.
+        if book is not None:
+            book.halt_futures(
+                key,
+                "exit through the stop (%s) is unconfirmed at Webull — "
+                "verify the fill in Webull Orders" % cid, cid)
+        return True, ("futures %s sent through the stop (%s), fill not "
+                      "yet confirmed — the book still shows it open; "
+                      "check Webull Orders" % (action.lower(), cid))
+    # CANCELLED or another terminal state: no stop rests, so a market exit
+    # cannot double-exit.
+    oid = _place(wb, contract, side, n)
+    note("FUTURES  %s %s x%d (%s)" % (side, contract, n, oid))
+    if book is not None:
+        if action == "CLOSE" and (claimed or book.claim(key)):
+            book.finish(key, positions.CLOSED,
+                        "closed on their call (futures)", price=None)
+        elif action == "TRIM":
+            book.trim(key, n, None, "their trim (futures) —")
+            book.arm_futures_stop(key)
+    return True, "futures %s sent: %s x%d" % (action.lower(), contract, n)
 
 
 # ---------------------------------------------------------------------------
