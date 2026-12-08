@@ -2718,6 +2718,12 @@ async function stickyLane(haveDiscord, haveWhop) {
      * one-directional: the Discord threshold is untouched, and this can only
      * fire when d === 0, so evictOtherLane() has nothing of his to close. */
     if (!lane && w >= 1 && d === 0) lane = "whop";
+    /* Same bootstrap for Discord (12/8, G's call): a profile holding one
+     * Discord room tab and NOT ONE Whop room tab cannot be the Whop lane,
+     * so one tab locks Discord too — no more needing 3 tabs open just to
+     * wake the extension. One-directional like the Whop rule: fires only
+     * when w === 0, so evictOtherLane() has nothing to close. */
+    if (!lane && d >= 1 && w === 0) lane = "discord";
     if (lane) await chrome.storage.local.set({ profile_lane: lane });
     return lane;
   } catch (e) { return ""; }
@@ -3197,7 +3203,15 @@ async function watchBuildSweep() {
     // This prevents an accidental copy in a personal Chrome profile from
     // polling, exporting stale data over the live export, or touching tabs.
     try { await checkBuild(); } catch (e) {}
-    if (!await assignedLane()) return;
+    if (!await assignedLane()) {
+      // Bootstrap (12/8): stickyLane() only ran inside openMissingRooms(),
+      // which this sweep never reaches while the lane is unassigned — a
+      // fresh profile could never lock its lane and sat inert forever.
+      // Try the lock here (it counts the open tabs itself); if it locks,
+      // fall through and run the jobs this same pass.
+      try { await stickyLane(false, false); } catch (e) {}
+      if (!await assignedLane()) return;
+    }
     const jobs = [pollRoomsFile, roomSchedule, weekendReopen, syncFills,
       ensureReaders, oneTabPerChannel, closeNonRoomTabs, evictOtherLane,
       refreshBridgeChannels, checkBridgeHealth, memoryShed, keepRoomsLoaded,
