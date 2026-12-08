@@ -511,9 +511,16 @@ def _acct_id(a):
 
 
 def _acct_kind(a):
-    """MARGIN / CASH / FUTURES / IRA, as best as Webull will admit to."""
+    """MARGIN / CASH / FUTURES / IRA, as best as Webull will admit to.
+
+    Webull puts the real class in account_class/account_label: the futures
+    account reports account_type MARGIN with account_class FUTURES and
+    label "Futures" (verified live 2026-12-07), so check those too —
+    reading account_type alone mislabels the futures account as MARGIN."""
     t = str(_find(a, "account_type", "accountType", "acct_type") or "").upper()
-    if "FUTUR" in t:
+    cls = str(_find(a, "account_class", "accountClass") or "").upper()
+    label = str(_find(a, "account_label", "accountLabel") or "").upper()
+    if "FUTUR" in t or "FUTUR" in cls or label == "FUTURES":
         return "FUTURES"
     if "IRA" in t or "ROTH" in t:
         return "IRA"
