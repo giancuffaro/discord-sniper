@@ -2,36 +2,36 @@
   "NES": {
     "account_tail": "...3T0B",
     "contract": "NESZ6",
-    "fill": 7244.0,
+    "fill": 7242.0,
     "module": "webull_futures.py",
-    "module_sha256": "dfcfb1b3be8e18ec8a7149847fa915d9b9d7c8b7e56ac9023309ca621e0cf926",
+    "module_sha256": "46824e812570c25b282a90774c876c15695eef675e1cfb8ad31c655faf5c2f9a",
     "orders": {
       "entry": {
-        "broker_order_id": "MIJU47J96FG64DU5VHQS8TGTDA",
+        "broker_order_id": "A3JMTLU3M7ON9JU2ET868FF869",
         "broker_status": "FILLED",
-        "client_order_id": "proofentry2612081012273e51",
-        "fill_price": 7244.0,
-        "filled_at": "2026-12-08 10:12:28 ET",
+        "client_order_id": "proofentry261208120756b916",
+        "fill_price": 7242.0,
+        "filled_at": "2026-12-08 12:07:57 ET",
         "order_type": "MARKET",
         "quantity": 1,
-        "sent_at": "2026-12-08 10:12:28 ET",
+        "sent_at": "2026-12-08 12:07:57 ET",
         "side": "BUY"
       },
       "flatten": {
-        "broker_order_id": "47GUV2FA1US8BPSHLJVJLT1EPB",
-        "client_order_id": "proofflat261208101238b606",
+        "broker_order_id": "59JU1S7J5V5O9EF6G4JB67CO19",
+        "client_order_id": "proofflat2612081208073acd",
         "order_type": "MARKET",
         "quantity": 1,
-        "sent_at": "2026-12-08 10:12:39 ET",
+        "sent_at": "2026-12-08 12:08:08 ET",
         "side": "SELL"
       },
       "stop": {
-        "client_order_id": "proofstop2612081012286df3",
+        "client_order_id": "proofstop2612081207577ef9",
         "order_type": "STOP_LOSS",
-        "placed_at": "2026-12-08 10:12:29 ET",
+        "placed_at": "2026-12-08 12:07:58 ET",
         "quantity": 1,
         "side": "SELL",
-        "stop_price": "7234",
+        "stop_price": "7232",
         "time_in_force": "GTC"
       }
     },
@@ -40,96 +40,96 @@
     "root": "NES",
     "steps": [
       {
-        "at": "2026-12-08 10:12:27 ET",
-        "detail": "session open, NESZ6 front month, stop API present, futures BP $201.84, no NES position, no working NES orders",
+        "at": "2026-12-08 12:07:56 ET",
+        "detail": "session open, NESZ6 front month, stop API present, futures BP $248.29, no NES position, no working NES orders",
         "name": "preflight",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:28 ET",
-        "detail": "BUY 1 NESZ6, broker order id MIJU47J96FG64DU5VHQS8TGTDA",
+        "at": "2026-12-08 12:07:57 ET",
+        "detail": "BUY 1 NESZ6, broker order id A3JMTLU3M7ON9JU2ET868FF869",
         "name": "entry_sent",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:28 ET",
-        "detail": "broker says FILLED 1 NESZ6 at 7244",
+        "at": "2026-12-08 12:07:57 ET",
+        "detail": "broker says FILLED 1 NESZ6 at 7242",
         "name": "entry_filled",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:29 ET",
-        "detail": "submit_protective_stop accepted proofstop2612081012286df3 at 7234",
+        "at": "2026-12-08 12:07:58 ET",
+        "detail": "submit_protective_stop accepted proofstop2612081207577ef9 at 7232",
         "name": "stop_placed",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:33 ET",
-        "detail": "re-read matched exactly: SELL NESZ6 STOP_LOSS 7234 GTC x1, status SUBMITTED",
+        "at": "2026-12-08 12:08:02 ET",
+        "detail": "re-read matched exactly: SELL NESZ6 STOP_LOSS 7232 GTC x1, status SUBMITTED",
         "name": "stop_verified",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:34 ET",
+        "at": "2026-12-08 12:08:03 ET",
         "detail": "cancel_protective_stop returned cancelled",
         "name": "stop_cancelled",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:38 ET",
-        "detail": "re-read of proofstop2612081012286df3 says CANCELLED",
+        "at": "2026-12-08 12:08:07 ET",
+        "detail": "re-read of proofstop2612081207577ef9 says CANCELLED",
         "name": "cancel_confirmed",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:39 ET",
-        "detail": "broker says the SELL filled at 7244.5 (proofflat261208101238b606)",
+        "at": "2026-12-08 12:08:08 ET",
+        "detail": "broker says the SELL filled at 7241.5 (proofflat2612081208073acd)",
         "name": "position_flattened",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:39 ET",
+        "at": "2026-12-08 12:08:09 ET",
         "detail": "positions read shows no NES position",
         "name": "flat_confirmed",
         "ok": true
       }
     ],
     "stop_points": 10.0,
-    "written_at": "2026-12-08T10:12:39-05:00"
+    "written_at": "2026-12-08T12:08:09-05:00"
   },
   "NNQ": {
     "account_tail": "...3T0B",
     "contract": "NNQZ6",
-    "fill": 26618.0,
+    "fill": 26604.0,
     "module": "webull_futures.py",
-    "module_sha256": "dfcfb1b3be8e18ec8a7149847fa915d9b9d7c8b7e56ac9023309ca621e0cf926",
+    "module_sha256": "46824e812570c25b282a90774c876c15695eef675e1cfb8ad31c655faf5c2f9a",
     "orders": {
       "entry": {
-        "broker_order_id": "EMI0EMNDE20KCE02HI86UJ44C9",
+        "broker_order_id": "S4HOJ10V05P9556OILDVH6IAC8",
         "broker_status": "FILLED",
-        "client_order_id": "proofentry261208101249ebd6",
-        "fill_price": 26618.0,
-        "filled_at": "2026-12-08 10:12:50 ET",
+        "client_order_id": "proofentry261208120812c9a5",
+        "fill_price": 26604.0,
+        "filled_at": "2026-12-08 12:08:13 ET",
         "order_type": "MARKET",
         "quantity": 1,
-        "sent_at": "2026-12-08 10:12:49 ET",
+        "sent_at": "2026-12-08 12:08:12 ET",
         "side": "BUY"
       },
       "flatten": {
-        "broker_order_id": "6IGM9A7KDB9K74R1GUFKQSQT69",
-        "client_order_id": "proofflat2612081013009873",
+        "broker_order_id": "HFGG28F914E2BO0R9IERPV3F69",
+        "client_order_id": "proofflat2612081208231770",
         "order_type": "MARKET",
         "quantity": 1,
-        "sent_at": "2026-12-08 10:13:00 ET",
+        "sent_at": "2026-12-08 12:08:23 ET",
         "side": "SELL"
       },
       "stop": {
-        "client_order_id": "proofstop26120810125012e6",
+        "client_order_id": "proofstop261208120813e8b6",
         "order_type": "STOP_LOSS",
-        "placed_at": "2026-12-08 10:12:51 ET",
+        "placed_at": "2026-12-08 12:08:14 ET",
         "quantity": 1,
         "side": "SELL",
-        "stop_price": "26608",
+        "stop_price": "26594",
         "time_in_force": "GTC"
       }
     },
@@ -138,61 +138,61 @@
     "root": "NNQ",
     "steps": [
       {
-        "at": "2026-12-08 10:12:49 ET",
-        "detail": "session open, NNQZ6 front month, stop API present, futures BP $201.29, no NNQ position, no working NNQ orders",
+        "at": "2026-12-08 12:08:12 ET",
+        "detail": "session open, NNQZ6 front month, stop API present, futures BP $247.24, no NNQ position, no working NNQ orders",
         "name": "preflight",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:49 ET",
-        "detail": "BUY 1 NNQZ6, broker order id EMI0EMNDE20KCE02HI86UJ44C9",
+        "at": "2026-12-08 12:08:12 ET",
+        "detail": "BUY 1 NNQZ6, broker order id S4HOJ10V05P9556OILDVH6IAC8",
         "name": "entry_sent",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:50 ET",
-        "detail": "broker says FILLED 1 NNQZ6 at 26618",
+        "at": "2026-12-08 12:08:13 ET",
+        "detail": "broker says FILLED 1 NNQZ6 at 26604",
         "name": "entry_filled",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:51 ET",
-        "detail": "submit_protective_stop accepted proofstop26120810125012e6 at 26608",
+        "at": "2026-12-08 12:08:14 ET",
+        "detail": "submit_protective_stop accepted proofstop261208120813e8b6 at 26594",
         "name": "stop_placed",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:55 ET",
-        "detail": "re-read matched exactly: SELL NNQZ6 STOP_LOSS 26608 GTC x1, status SUBMITTED",
+        "at": "2026-12-08 12:08:18 ET",
+        "detail": "re-read matched exactly: SELL NNQZ6 STOP_LOSS 26594 GTC x1, status SUBMITTED",
         "name": "stop_verified",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:12:56 ET",
+        "at": "2026-12-08 12:08:19 ET",
         "detail": "cancel_protective_stop returned cancelled",
         "name": "stop_cancelled",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:13:00 ET",
-        "detail": "re-read of proofstop26120810125012e6 says CANCELLED",
+        "at": "2026-12-08 12:08:23 ET",
+        "detail": "re-read of proofstop261208120813e8b6 says CANCELLED",
         "name": "cancel_confirmed",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:13:01 ET",
-        "detail": "broker says the SELL filled at 26612 (proofflat2612081013009873)",
+        "at": "2026-12-08 12:08:24 ET",
+        "detail": "broker says the SELL filled at 26599.5 (proofflat2612081208231770)",
         "name": "position_flattened",
         "ok": true
       },
       {
-        "at": "2026-12-08 10:13:01 ET",
+        "at": "2026-12-08 12:08:24 ET",
         "detail": "positions read shows no NNQ position",
         "name": "flat_confirmed",
         "ok": true
       }
     ],
     "stop_points": 10.0,
-    "written_at": "2026-12-08T10:13:01-05:00"
+    "written_at": "2026-12-08T12:08:24-05:00"
   }
 }

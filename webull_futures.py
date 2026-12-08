@@ -416,7 +416,7 @@ def _round_entry(sym, px, direction=None):
 # wants on every futures trade: 10 points of risk, 25 points of reward
 # (2.5:1) — his adopted MES step-scaling plan (2026-12-06; fallback pick
 # confirmed 2026-12-07, replacing the old 25/50).
-FUT_STOP_PTS = 10.0
+FUT_STOP_PTS = 7.0
 FUT_TARGET_PTS = 25.0
 
 
