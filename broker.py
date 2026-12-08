@@ -89,6 +89,44 @@ class BrokerBase(object):
         raise NotImplementedError
 
     # ---- orders ---------------------------------------------------------
+    # The buy() ticket contract (12/6 audit M19). buy() was missing from
+    # this contract entirely, so a second broker could return anything and
+    # the bridge would KeyError mid-trade. A buy ticket MUST be a dict with
+    # these keys; validate_ticket() enforces it at the adapter boundary.
+    BUY_TICKET_KEYS = ("ok", "state", "order_id", "occ", "what", "limit",
+                       "bid", "ask", "blind", "symbol", "side", "strike",
+                       "expiry", "qty", "stop_child", "stop_born",
+                       "submission_uncertain")
+    SELL_TICKET_KEYS = ("ok", "state", "order_id", "occ", "what", "limit",
+                        "order_limit", "bid", "ask", "symbol", "qty")
+
+    @staticmethod
+    def validate_ticket(ticket, kind="buy"):
+        """Raise Refused unless `ticket` carries every key callers read.
+        Called by get_broker's wrapper on the first buy/sell so a malformed
+        adapter fails loudly at connect-time testing, not mid-position."""
+        keys = (BrokerBase.BUY_TICKET_KEYS if kind == "buy"
+                else BrokerBase.SELL_TICKET_KEYS)
+        if not isinstance(ticket, dict):
+            raise Refused("%s ticket is not a dict (%r) — adapter contract "
+                          "broken" % (kind, type(ticket).__name__))
+        missing = [k for k in keys if k not in ticket]
+        if missing:
+            raise Refused("%s ticket missing keys %s — adapter contract "
+                          "broken" % (kind, ", ".join(missing)))
+        return ticket
+
+    def buy(self, symbol, side, strike, expiry, qty, their_price=None,
+            price_mode=None, bracket_stop_pct=None):
+        """REQUIRED -> buy ticket dict (see BUY_TICKET_KEYS).
+
+        state is "working" on acceptance — acceptance is NOT a fill.
+        submission_uncertain=True means the broker may have accepted the
+        order but the confirmation never arrived; the caller books it as
+        working under order_id and lets the fill watcher settle it. An
+        unreadable side raises Refused — never a guessed opposite trade."""
+        raise NotImplementedError
+
     def entry_limit(self, bid, ask):
         """REQUIRED -> float. What to bid given the book. The house rule is
         the caller's price or better, never chasing the ask."""
@@ -110,7 +148,8 @@ class BrokerBase(object):
 
     def sell(self, symbol, side, strike, expiry, qty, ref_price=None,
              urgent=False):
-        """REQUIRED -> order id. urgent=True crosses the bid to get out."""
+        """REQUIRED -> sell ticket dict (see SELL_TICKET_KEYS).
+        urgent=True crosses the bid to get out."""
         raise NotImplementedError
 
     def place_stop(self, symbol, side, strike, expiry, qty, fill_price,
@@ -207,6 +246,18 @@ def get_broker(cfg, which=None, require_execution=False, **kw):
         if missing:
             raise Refused("%s adapter is data-only/incomplete for live execution "
                           "(missing %s)" % (name, ", ".join(missing)))
+        # Ticket-shape enforcement (12/6 audit M19): wrap buy/sell so a
+        # malformed ticket fails at the adapter boundary with a Refused
+        # naming the missing keys, instead of a KeyError deep in the
+        # bridge mid-trade. Wrapping is idempotent per client.
+        if not getattr(client, "_tickets_validated", False):
+            _buy, _sell = client.buy, client.sell
+            def _checked_buy(*a, **k):
+                return BrokerBase.validate_ticket(_buy(*a, **k), "buy")
+            def _checked_sell(*a, **k):
+                return BrokerBase.validate_ticket(_sell(*a, **k), "sell")
+            client.buy, client.sell = _checked_buy, _checked_sell
+            client._tickets_validated = True
     return client
 
 

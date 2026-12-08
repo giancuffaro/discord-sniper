@@ -112,6 +112,12 @@ FILL_COLS = [
     "gamma_read",         # sleepy / normal / hot / VIOLENT
     # how sure are we this fill is real
     "integrity",
+    # WHICH EARS HEARD IT (12/6, gateway trial): "gateway" or
+    # "discord-extension". Appended LAST on purpose — every reader of this
+    # file is a DictReader (build_alerts, summary below), and a trailing
+    # column leaves every existing field exactly where it was, including
+    # in rows written before this column existed.
+    "source",
 ]
 
 DECAY_COLS = ["ts", "iso", "coid", "room", "trader", "symbol", "side",
@@ -382,6 +388,7 @@ def record_fill(p, quote=None, integrity="UNKNOWN"):
             "delta": g.get("delta", ""), "gamma": g.get("gamma", ""),
             "theta": g.get("theta", ""), "iv": g.get("iv", ""),
             "integrity": integrity,
+            "source": p.get("source") or "",
             **entry,
         })
     except Exception:                                       # noqa: BLE001

@@ -45,6 +45,20 @@ if (typeof window.__SNIPER_WHOP_STOP__ === "function") {
 }
 
 const SEEN = new Set();       // post ids / chat keys already sent
+const WHEALTH = { containers: 0, bodiesEmpty: 0, ageMiss: 0 };  // selector-rot tell (12/6 F-S5)
+function _hashWhop(t) {
+  let h = 5381;
+  const str = String(t || "");
+  for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+  return h;
+}
+function _pruneSeen() {
+  if (SEEN.size > 6000) {
+    let n = SEEN.size - 5000;
+    for (const k of SEEN) { if (n-- <= 0) break; SEEN.delete(k); }
+  }
+}
+const PENDING_TEXT = new Map(); // feed id -> first-seen ts, sent image-only, text may still paint
 const STARTED = Date.now();
 let timer = null;
 
@@ -121,11 +135,12 @@ function ageToTs(lines) {
   return Date.now();
 }
 
-function send(text, author, at, images) {
+function send(text, author, at, images, mid) {
   const ts = at || Date.now();
   chrome.runtime.sendMessage({
     type: "MESSAGE",
     platform: "whop",
+    mid: mid || "",
     text: text,
     images: images || [],
     author: author || "?",
@@ -135,7 +150,11 @@ function send(text, author, at, images) {
     // History = the post's own age says it's old, OR the first 15 seconds
     // after a (re)load (the page painting what already happened). History
     // is captured, studied, never traded.
-    history: ts < STARTED - 5000 || (Date.now() - STARTED) < 15000,
+    // FRESHNESS PARITY (12/6 F-S6): Discord marks history by post age
+    // (>3 min), Whop also blanketed the first 15s after load — a live
+    // alert painted 10s after a reload was filed as history and never
+    // traded. History is now age-based with only a 3s initial-paint grace.
+    history: (Date.now() - ts) > 3 * 60 * 1000 || (Date.now() - STARTED) < 3000,
     url: location.href
   }).then(function (r) {
     // 9/18: SAY what happened to every post. A whole morning of Whop reads
@@ -161,10 +180,22 @@ function readFeedPosts() {
   for (const c of containers) {
     const id = "p|" + c.id.slice(5, -10);   // strip "post_" and "_container"
     if (SEEN.has(id)) continue;
+    WHEALTH.containers++;
     let text = "";
     try {
       const body = c.querySelector('div[class*="post-body"]');
       text = body ? clean(body.innerText) : "";
+      if (!text) {
+        // POST-BODY FALLBACK (12/6 F-S5): post-body is a single point of
+        // failure — a Whop class rename would blank every feed alert
+        // silently. If the container carries substantive text beyond its
+        // header lines, read that (minus the header) instead of nothing.
+        WHEALTH.bodiesEmpty++;
+        const lines = String(c.innerText || "").split("\n")
+          .map(x => x.trim()).filter(Boolean);
+        const rest = clean(lines.slice(2).join(" "));
+        if (rest && rest.length >= 12) text = rest;
+      }
     } catch (e) { text = ""; }
     const images = imagesIn(c);
     // Text OR a screenshot is enough now — an image-only alert used to be
@@ -178,9 +209,28 @@ function readFeedPosts() {
       author = lines[0] || "?";
       at = ageToTs(lines);          // the post's REAL age (the VXX lesson)
     } catch (e) {}
+    // DON'T BURN THE ID ON AN UNPAINTED BODY (12/6 audit): a feed post
+    // whose text selector missed during hydration was sent image-only and
+    // marked SEEN — when the real text painted a sweep later it was never
+    // re-sent, leaving a blank export row and a missed call. Image-only
+    // sends now park in PENDING_TEXT: the screenshot read fires at once,
+    // and if text arrives within 10 minutes it is sent as the same post
+    // (same mid, longer text — the worker's dedupe lets the fuller read
+    // through and the bridge's revision path supersedes, never doubles).
+    if (!text) {
+      if (!PENDING_TEXT.has(id)) {
+        PENDING_TEXT.set(id, Date.now());
+        send(text, author, at, images, id);
+      } else if (Date.now() - PENDING_TEXT.get(id) > 10 * 60 * 1000) {
+        PENDING_TEXT.delete(id);
+        SEEN.add(id);               // genuinely image-only; finalize
+      }
+      continue;
+    }
+    PENDING_TEXT.delete(id);
     SEEN.add(id);
-    if (SEEN.size > 6000) SEEN.clear();
-    send(text, author, at, images);
+    _pruneSeen();
+    send(text, author, at, images, id);
   }
 }
 
@@ -221,17 +271,20 @@ function readChatMessages() {
       const body = r.querySelector('[class*="ChatMessageRichContent"]');
       const text = body ? clean(body.innerText) : "";
       if (!text) continue;
-      // chat rows carry no DOM id — author + clock + text is the identity
-      const key = "c|" + lastAuthor + "|" + lastTime + "|" + text.slice(0, 120);
+      // Chat rows carry no DOM id — synthesize a stable mid (12/6 F-S12)
+      // so the worker's dedupe and any cross-path comparison see the same
+      // identity a feed post carries: room|author|clock|hash(text).
+      const key = "c|" + roomId() + "|" + lastAuthor + "|" + lastTime +
+                  "|" + _hashWhop(text);
       if (SEEN.has(key)) continue;
       SEEN.add(key);
-      if (SEEN.size > 6000) SEEN.clear();
+      _pruneSeen();
       // 9/18: the header clock ("1:42 PM") IS the row's time. Date.now()
       // here made every chat row painted after a reload's first 15 s look
       // brand new — the 14:29 reload re-sent 2:07 PM chatter as fresh, and
       // a trade-like line from an hour ago would have passed the 3-min
       // stale gate. No clock parsed = now (the staleness guard still rules).
-      send(text, lastAuthor, clockToTs(lastTime));
+      send(text, lastAuthor, clockToTs(lastTime), [], key);
     } catch (e) { /* one bad row never stops the sweep */ }
   }
 }
@@ -303,6 +356,7 @@ timer = setInterval(function () {
     console.warn("[sniper] whop reader stopping — extension context gone");
     window.__SNIPER_WHOP_STOP__(); return;
   }
+  _armObserver();   // F-S13: re-narrow after SPA navigation
   sweep();
   SWEEPS += 1;
   if (SWEEPS % 30 === 0) {          // once a minute: proof the poll is alive
@@ -319,13 +373,51 @@ timer = setInterval(function () {
 // throttle lets through within a second. The poll stays as the backstop.
 let mutTimer = null;
 let observer = null;
+let observedEl = null;
+// F-S13 (12/6): narrow the observer to the feed/chat container once one
+// exists. Observing documentElement with characterData armed the
+// debounce on every text change anywhere on a busy Whop page (nav
+// badges, presence dots, timers) — the sweep cost was the same, but
+// the wakeups were constant. The document-level watch stays only
+// until the first container is found, and the 2s poll re-arms onto
+// the new container after a SPA navigation. The poll remains the
+// backstop either way, so a too-narrow target can only cost latency
+// the poll already bounds.
+function _observeTarget() {
+  try {
+    const nodes = [];
+    document.querySelectorAll('div[id^="post_"]').forEach(function (e) {
+      if (e.id && e.id.endsWith("_container")) nodes.push(e);
+    });
+    if (!nodes.length) {
+      document.querySelectorAll('[class*="ChatMessageContainer"]')
+        .forEach(function (e) { nodes.push(e); });
+    }
+    if (!nodes.length) return null;
+    let el = nodes[0];
+    for (const n of nodes.slice(1)) {
+      while (el && !el.contains(n)) el = el.parentElement;
+    }
+    return (el && el !== document.documentElement) ? el : null;
+  } catch (e) { return null; }
+}
+function _armObserver() {
+  try {
+    if (!observer) return;
+    const target = _observeTarget() || document.documentElement;
+    if (target === observedEl) return;
+    try { observer.disconnect(); } catch (e) {}
+    observedEl = target;
+    observer.observe(target, { childList: true, subtree: true,
+                               characterData: true });
+  } catch (e) { /* the poll backstop still runs */ }
+}
 try {
   observer = new MutationObserver(function () {
     if (stopped || mutTimer) return;
     mutTimer = setTimeout(function () { mutTimer = null; if (!stopped) sweep(); }, 300);
   });
-  observer.observe(document.documentElement, { childList: true, subtree: true,
-                                               characterData: true });
+  _armObserver();
 } catch (e) { observer = null; }
 
 // HEALTH PULSE (8/25): once a minute, tell the worker whether this page
@@ -340,6 +432,8 @@ pulseTimer = setInterval(function () {
     chrome.runtime.sendMessage({
       type: "WHOP_PULSE",
       ok: txt.replace(/\s+/g, "").length > 120,
+      health: { containers: WHEALTH.containers,
+                bodiesEmpty: WHEALTH.bodiesEmpty },
       href: location.href
     }, function () { void chrome.runtime.lastError; });
   } catch (e) {}

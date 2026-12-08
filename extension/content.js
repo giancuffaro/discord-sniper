@@ -24,7 +24,19 @@ if (typeof window.__SNIPER_STOP__ === "function") {
   try { window.__SNIPER_STOP__(); } catch (e) { /* old copy already gone */ }
 }
 
-const SEEN = new Map();   // message id -> captured text LENGTH (embed-race fix)
+const SEEN = new Map();   // message id -> hash of captured text (12/6: was LENGTH —
+// same-length edits were invisible; a hash sees any text change, and an
+// unchanged re-sweep still dedupes. Embed hydration changes the hash too.)
+function _hashText(t) {
+  let h = 5381;
+  const str = String(t || "").replace(/\s+/g, " ").trim();
+  for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+  return h;
+}
+// Extraction-health counters (12/6 F-S9): heartbeat liveness alone could
+// not see selector rot — a reader whose textOf() went empty kept beating
+// "alive" while reading nothing. These ride the 30s beat.
+const HEALTH = { rows: 0, emptyText: 0, sends: 0 };
 const STARTED = Date.now();
 let observer = null;
 let watching = null;
@@ -162,15 +174,23 @@ function handle(li) {
    * costs almost nothing to decide now.
    */
   if (SEEN.has(li.id)) {
-    let raw = 0;
-    try { raw = (li.textContent || "").length; } catch (e) { raw = -1; }
+    // Hash gate (12/6 F-S2): length alone made same-length edits invisible
+    // forever. textContent is one native read; hashing it is still far
+    // cheaper than the querySelectorAll walks below.
+    let rawHash = null;
+    try { rawHash = _hashText(li.textContent || ""); } catch (e) { rawHash = null; }
     const prevRaw = RAW_LEN.get(li.id);
-    if (raw >= 0 && prevRaw !== undefined && raw <= prevRaw) return;
-    if (raw >= 0) RAW_LEN.set(li.id, raw);
+    if (rawHash !== null && prevRaw !== undefined && rawHash === prevRaw) return;
+    if (rawHash !== null) RAW_LEN.set(li.id, rawHash);
   } else {
-    try { RAW_LEN.set(li.id, (li.textContent || "").length); } catch (e) {}
+    try { RAW_LEN.set(li.id, _hashText(li.textContent || "")); } catch (e) {}
   }
-  if (RAW_LEN.size > 3000) RAW_LEN.clear();
+  if (RAW_LEN.size > 3000) {
+    // Oldest-first prune, never clear-all (a clear re-emits the whole room).
+    let _n = RAW_LEN.size - 2500;
+    for (const _k of RAW_LEN.keys()) { if (_n-- <= 0) break; RAW_LEN.delete(_k); }
+  }
+  HEALTH.rows++;
   // EMBED RACE FIX (8/30, G: "every bot puts the trade inside an embed" —
   // HD Greeter, ZTRADEZ BOT, Options Insider Alerts, Nitro Trades all send
   // an empty body with the call in the embed): Discord paints the message
@@ -182,13 +202,19 @@ function handle(li) {
   // stays deduped. The worker's seenMessage mirrors this (mid + length).
   const text = textOf(li);
   const images = imagesOf(li);
-  const prevLen = SEEN.get(li.id);
-  if (prevLen !== undefined && text.length <= prevLen) return;  // nothing new
-  if (!text && !images.length) return;  // blank shell, embed not hydrated —
-                                        // leave UNRECORDED so the hydration
-                                        // mutation still passes through
-  SEEN.set(li.id, text.length);
-  if (SEEN.size > 3000) SEEN.clear();
+  if (!text && !images.length) {
+    // Selector-rot tell: row has visible text but textOf found none.
+    try { if ((li.innerText || "").trim().length > 20) HEALTH.emptyText++; } catch (e) {}
+    return;  // blank shell, embed not hydrated — leave UNRECORDED so the
+             // hydration mutation still passes through
+  }
+  const _h = _hashText(text) + "|" + images.length;
+  if (SEEN.get(li.id) === _h) return;  // same words, same images — nothing new
+  SEEN.set(li.id, _h);
+  if (SEEN.size > 3000) {
+    let _n = SEEN.size - 2500;
+    for (const _k of SEEN.keys()) { if (_n-- <= 0) break; SEEN.delete(_k); }
+  }
 
   const t = li.querySelector("time[datetime]");
   const postedAt = t ? Date.parse(t.getAttribute("datetime")) : Date.now();
@@ -224,9 +250,11 @@ function handle(li) {
   // .catch() alone doesn't stop the console error. Wrap it, and when it fires,
   // shut this dead copy down so it stops trying; the fresh copy the background
   // re-injects (and the tab auto-refresh) takes over the reading.
+  HEALTH.sends++;
   try {
     chrome.runtime.sendMessage({
       type: "MESSAGE",
+      detectedAt: Date.now(),   // ingestion telemetry (12/6 F-S14)
       mid: li.id,             // the Discord message id — stable identity so the
                               // worker can drop a re-read instead of logging it
                               // again (the reader re-scans on every sweep, and a
@@ -250,12 +278,29 @@ function handle(li) {
 }
 
 function onMutations(records) {
+  const done = new Set();
+  const once = (li) => {
+    if (!li || done.has(li.id)) return;
+    done.add(li.id);
+    handle(li);
+  };
   for (const r of records) {
+    // Embed hydration and edits mutate INSIDE an existing row (12/6 F-S1):
+    // characterData records and added nodes deep in a row resolve to their
+    // message li via closest() instead of waiting for the 5s sweep.
+    if (r.type === "characterData") {
+      const el = r.target && r.target.parentElement;
+      if (el && el.closest) once(el.closest('li[id^="chat-messages-"]'));
+      continue;
+    }
     for (const n of r.addedNodes) {
       if (n.nodeType !== 1) continue;
-      if (n.id && n.id.startsWith("chat-messages-")) handle(n);
-      else if (n.querySelectorAll) {
-        n.querySelectorAll('li[id^="chat-messages-"]').forEach(handle);
+      if (n.id && n.id.startsWith("chat-messages-")) once(n);
+      else {
+        if (n.closest) once(n.closest('li[id^="chat-messages-"]'));
+        if (n.querySelectorAll) {
+          n.querySelectorAll('li[id^="chat-messages-"]').forEach(once);
+        }
       }
     }
   }
@@ -268,7 +313,7 @@ function attach() {
   if (observer) observer.disconnect();
   watching = list;
   observer = new MutationObserver(onMutations);
-  observer.observe(list, { childList: true, subtree: true });
+  observer.observe(list, { childList: true, subtree: true, characterData: true });
   chrome.runtime.sendMessage({ type: "ATTACHED", channelId: channelId(),
                                channelName: channelName() })
     .catch(() => {});
@@ -626,6 +671,25 @@ function liveSweep() {
 // from under us, so re-check for it rather than attaching once and hoping.
 attach();
 liveSweep();
+// LIST-REPLACEMENT WATCH (12/6 F-S8): channel switches swap the whole
+// message list; a lightweight body observer re-attaches within ~100ms
+// instead of waiting for the 5s timer (the blind window after a switch).
+try {
+  const _bodyObs = new MutationObserver(() => { attach(); });
+  _bodyObs.observe(document.body, { childList: true, subtree: false });
+} catch (e) { /* timer attach remains the backstop */ }
+// RE-PIN (12/6 F-S7): Discord's virtualized list stops rendering new rows
+// when a tab is scrolled up — an inactive room tab scrolled up by a stray
+// wheel event went blind. If the jump-to-present pill is showing and this
+// tab is hidden/inactive, click back to the bottom. NEVER scrolls a tab
+// Gian is looking at.
+function _repinIfScrolledUp() {
+  try {
+    if (!document.hidden && document.hasFocus()) return;
+    const pill = document.querySelector('[class*="jumpToPresent"], [class*="JumpToPresent"]');
+    if (pill) pill.click();
+  } catch (e) { /* best-effort */ }
+}
 // The observer handles normal alerts immediately. This timer only repairs a
 // replaced list or a missed mutation, so running it every 1.5 seconds across
 // every room wasted multiple CPU cores for no speed benefit.
@@ -637,6 +701,7 @@ timer = setInterval(function () {
   try { alive = !!(chrome.runtime && chrome.runtime.id); } catch (e) { alive = false; }
   if (!alive) { window.__SNIPER_STOP__(); return; }
   attach();
+  _repinIfScrolledUp();
   liveSweep();       // catch anything the live observer missed, every tick
   liveScan();        // and notice when the server goes LIVE on voice/stage
 }, 5000);
@@ -655,6 +720,8 @@ function _readerHealth() {
     channelId: (location.pathname.match(/\/channels\/\d+\/(\d+)/) || [])[1]
                || null,
     rows: rows,
+    health: { rowsHandled: HEALTH.rows, emptyText: HEALTH.emptyText,
+              sends: HEALTH.sends },
     listFound: !!list,
     observing: !!observer,          // false = watcher died, reads nothing
     wasDiscarded: !!document.wasDiscarded,
@@ -687,7 +754,7 @@ document.addEventListener("resume", function () {
     if (list) {
       if (observer) { try { observer.disconnect(); } catch (e) { } }
       observer = new MutationObserver(onMutations);
-      observer.observe(list, { childList: true, subtree: true });
+      observer.observe(list, { childList: true, subtree: true, characterData: true });
       list.querySelectorAll('li[id^="chat-messages-"]').forEach(handle);
     }
   } catch (e) { }

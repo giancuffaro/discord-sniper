@@ -46,11 +46,22 @@
     "assume_weekly_expiry": true,
     "_reset_paper_daily": "Clear all paper/dry-run positions at New York midnight so the popup starts each day with a clean paper book. Live (real-money) positions are never touched. true = clear daily, false = carry paper positions over.",
     "reset_paper_daily": true,
-    "_ai_reader": "READING intelligence for the calls the regex can't crack. Only runs on a MISSED message: hands that one line to Claude, which reads it into a clean call that still passes every guard (a made-up ticker is refused). It never decides to trade. enabled+api_key set it; the popup does this for you. Empty key = off, no cost.",
+    "_ai_reader": "READING intelligence for the calls the regex can't crack. Hands that one line to an AI reader (Muse first, then OpenAI, Gemini, Anthropic last) which reads it into a clean call that still passes every guard (a made-up ticker is refused). It never decides to trade. Keys live in ai_provider_keys below (the popup saves them); the Anthropic fallback key is execution.ai_reader.api_key. No keys = off, no cost.",
     "ai_reader": {
       "enabled": false,
       "api_key": "",
-      "model": "claude-3-5-haiku-latest"
+      "model": "claude-haiku-4-5-20251001"
+    },
+    "_ai_provider_keys": "Keys for the AI reader lanes, saved by the popup. Muse = Meta Model API key (or set MODEL_API_KEY in the environment instead). Reader order defaults to muse, openai, gemini; override with context_observer.reader_provider_order. Models default to muse-spark-1.3 / gpt-5.4 / gemini-3.1-flash-lite; override with context_observer.models / vision_models.",
+    "ai_provider_keys": {
+      "muse": "",
+      "openai": "",
+      "gemini": ""
+    },
+    "context_observer": {
+      "enabled": false,
+      "models": {},
+      "vision_models": {}
     },
     "webull": {
       "app_key": "",
@@ -91,13 +102,11 @@
     "ratchet_enabled": true,
     "take_profit_hard_close": false
   },
-  "_simulation": "Honest test-mode fills and optional tactics, all OFF by default. realistic_fills subtracts real per-contract fees. entry_offset_dollars bids that much under their price (0.05 = $5/option). auto_breakeven sells sell_fraction at +at_pct and moves the stop to breakeven. auto_ladder runs YOUR own exit on their entry: trims at each rung's at%, keeps keep_runners contracts, and drags the stop to fill*(1+stop_to/100) (stop_to null = leave it). Default plan: +10% same stop, +20% breakeven, +30% lock +10%, keep 2. Flip these in the popup's Realism & tactics section.",
+  "_simulation": "Honest test-mode fills and optional tactics, all OFF by default. realistic_fills subtracts real per-contract fees. auto_breakeven sells sell_fraction at +at_pct and moves the stop to breakeven. auto_ladder runs YOUR own exit on their entry: trims at each rung's at%, keeps keep_runners contracts, and drags the stop to fill*(1+stop_to/100) (stop_to null = leave it). Default plan: +10% same stop, +20% breakeven, +30% lock +10%, keep 2. Flip these in the popup's Realism & tactics section.",
   "simulation": {
     "realistic_fills": false,
     "fee_per_contract": 0.65,
     "fee_per_future": 1.24,
-    "entry_offset_dollars": 0.0,
-    "entry_offset_points": 0.0,
     "auto_breakeven": {
       "enabled": false,
       "at_pct": 10.0,
@@ -128,6 +137,18 @@
   "pullback": {
     "timeout_seconds": 300,
     "poll_seconds": 2
+  },
+  "_gateway_reader": "THE GATEWAY TRIAL (12/6). A second reader hears the same Discord rooms over Discord's gateway websocket and posts each message to the bridge, which dedupes by message id against the extension's posts — first arrival trades, second is dropped, so the two paths can never double-fire and failover needs no switch. enabled=false (the default) means the gateway trades NOTHING: the reader exits and the bridge refuses its posts. Flip enabled to true to start the trial; flipping it back stops gateway trades instantly, no restart. token is the DUMMY account's token ONLY — automating a user account violates Discord's Terms of Service and the dummy absorbs that ban risk; NEVER put your main account's token here. The DISCORD_GATEWAY_TOKEN environment variable overrides token. channels empty = every `on` Discord room in extension/rooms.txt. testing_channels forces those rooms to paper on the gateway path (mirror your popup TESTING flips here). entry_mode: leave blank to mirror the pullback default, or set \"instant\"/\"pullback\" if you flip the Strategies pullback switch mid-trial. See gateway_trial/TRIAL-PLAN.md.",
+  "gateway_reader": {
+    "enabled": false,
+    "token": "",
+    "channels": [],
+    "testing_channels": [],
+    "live_channels": [],
+    "entry_mode": "",
+    "ai_verify": true,
+    "bridge_url": "http://127.0.0.1:8787",
+    "gateway_url": "wss://gateway.discord.gg/?v=10&encoding=json"
   },
   "spx_entry_channels": [],
   "default_symbol_channels": {},

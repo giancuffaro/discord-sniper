@@ -147,3 +147,26 @@ reads.log*
 deadman.log*
 launcher-probe.log*
 whop-loop.log*
+
+# 12/6 audit: credential-shaped files and runtime state AUTO PUSH must
+# never sweep up (patterns only — untracking already-tracked files is
+# Gian's call, see AUDIT-2026-12-06.md)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.sqlite3
+*.tmp
+nt_quote_*.json
+reader_usage.jsonl
+# Gateway trial (12/6): the code and plan are tracked; the trial's data
+# (message logs, path comparisons) is trading record and stays on the PC.
+gateway_trial/*.jsonl
+**/User Data/
+**/Default/Cookies
+**/Login Data
+
+# SDK winner cache written at runtime (12/6 latency S9) — names only, still local state
+sdk_winners.json
+sdk_winners.json.tmp

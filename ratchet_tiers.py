@@ -1,22 +1,28 @@
-"""Tiered ratchet — his ask, 9/2/26.
+"""The ratchet ladder — one ladder for every premium (9/3, respaced 9/10).
 
-WHY TIERS EXIST
----------------
+CURRENT LIVE SHAPE (the 9/2 price tiers this file is named for are
+retired — the dated history below TIERS tells that story):
+
+    born stop -5% (settings.json strategy.stop_loss_pct)
+    at +3% the stop locks to BREAKEVEN, then every further +5%
+    locks another +5%.
+
+The popup's Numbers path (ratchet_arm_pct / ratchet_rung_pct) replaces
+TIERS with a single (arm, BE, rung) tier at runtime via
+bridge.apply_strategy_numbers — the constants below are the defaults
+that path starts from, and _ratchet_live() in bridge.py serves the
+numbers AS THEY RUN. Older comments and replay scripts that say
+"5/3/5" name this same ladder by its born/arm/rung shorthand; the
+"10/10/10" and price-tier shapes in the history are retired.
+
+WHY THE FLOORS EXIST
+--------------------
 A percentage is not the same amount of noise at every premium. The bid on a
 $0.40 contract moves in $0.01 ticks, so ONE tick is 2.5% — a "breakeven" stop
 on a cheap lotto sits inside the spread and gets scratched by a quote flicker,
 not by the market. That same 5% on a $4.00 contract is $0.20, several ticks
-away, and perfectly safe to use.
-
-So the rule stops being one number and becomes three, picked off what he
-actually PAID for the contract:
-
-    UNDER $1.00   arms +25%, first lock +10%, then +15% a rung   (loose)
-    $1.00-$1.99   arms +15%, first lock  0% (BE), then +10%      (middle)
-    $2.00 AND UP  arms +10%, first lock  +5%, then  +5%          (tight)
-
-Cheap contracts lock LATER but lock MORE per rung. Expensive contracts lock
-early and often, because their noise floor is small enough to allow it.
+away, and perfectly safe to use. The two safety floors below keep the one
+ladder honest at every premium instead of tiering the ladder itself.
 
 TWO SAFETY FLOORS
 -----------------
@@ -96,15 +102,28 @@ MIN_RUNG_TICKS = 4.0                 # floor 1
 MIN_STOP_TICKS = 2.0                 # floor 2 hard minimum
 
 
-def tick_size(price):
-    """US option tick: a penny under $3.00, a nickel at $3.00 and above."""
+def tick_size(price, symbol=None):
+    """US option tick for THIS contract (12/6 audit L1).
+
+    The price-only rule (penny under $3, nickel above) is wrong for penny-
+    program names above $3 and for SPY/QQQ-class names that tick in pennies
+    at every price — a nickel assumption there widened rungs and floored
+    stops a full nickel away from where the exchange would have rested
+    them. webull_options.tick_step owns the real table; borrow it when a
+    symbol is known, fall back to the coarse rule when it is not."""
+    if symbol:
+        try:
+            from webull_options import tick_step as _ts
+            return float(_ts(price, symbol))
+        except Exception:                                 # noqa: BLE001
+            pass
     try:
         return 0.05 if float(price) >= 3.0 else 0.01
     except (TypeError, ValueError):
         return 0.01
 
 
-def ratchet_plan(fill_price):
+def ratchet_plan(fill_price, symbol=None):
     """(arm_pct, first_lock_pct, step_pct) for what he paid, tick floor applied.
 
     fill_price is the REAL fill, not the caller's posted price — the same
@@ -122,13 +141,13 @@ def ratchet_plan(fill_price):
     arm, first, step = plan
     if f > 0:
         # FLOOR 1: widen the rung until it is worth at least 4 ticks.
-        min_step = (tick_size(f) * MIN_RUNG_TICKS) / f * 100.0
+        min_step = (tick_size(f, symbol) * MIN_RUNG_TICKS) / f * 100.0
         if step < min_step:
             step = round(min_step, 2)
     return arm, first, step
 
 
-def ratchet_locked_pct(gain_pct, fill_price):
+def ratchet_locked_pct(gain_pct, fill_price, symbol=None):
     """How much profit the stop should be locking right now, as a percent above
     the fill — or None while the trade hasn't reached its first rung.
 
@@ -146,7 +165,7 @@ def ratchet_locked_pct(gain_pct, fill_price):
     """
     if gain_pct is None:
         return None
-    arm, first, step = ratchet_plan(fill_price)
+    arm, first, step = ratchet_plan(fill_price, symbol)
     if step <= 0:
         return None
     if float(gain_pct) < arm - 1e-9:
@@ -156,7 +175,7 @@ def ratchet_locked_pct(gain_pct, fill_price):
 
 
 def ratchet_stop_price(fill_price, locked_pct, bid=None, ask=None,
-                       current_stop=None, direction=1):
+                       current_stop=None, direction=1, symbol=None):
     """The dollar price the resting stop should move to, spread floor applied.
 
     Returns None when the move isn't safe or isn't an improvement — the caller
@@ -180,7 +199,7 @@ def ratchet_stop_price(fill_price, locked_pct, bid=None, ask=None,
 
     dirn = -1 if int(direction or 1) < 0 else 1
     want = fill * (1.0 + dirn * float(locked_pct) / 100.0)
-    tick = tick_size(want)
+    tick = tick_size(want, symbol)
 
     try:
         b = float(bid) if bid else None

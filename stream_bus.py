@@ -171,7 +171,9 @@ class StockStream:
             self.log("[stream] SDK has no DataStreamingClient (%s) — HTTP prices only"
                      % str(e)[:60])
             return
+        _backoff = 15
         while True:
+            _connected_at = time.monotonic()
             # HANDLER LEAK (9/7, found during a routine sweep): the SDK wires
             # up its own file logging on webull_data_streaming_sdk.log fresh
             # inside every DataStreamingClient() construction and never tears
@@ -226,7 +228,15 @@ class StockStream:
                 self._client = cli
                 cli.connect_and_loop_forever()          # blocks
             except Exception as e:                      # noqa: BLE001
-                self.log("[stream] dropped (%s) — reconnecting in 15s" % str(e)[:80])
+                self.log("[stream] dropped (%s) — reconnecting in %ds"
+                         % (str(e)[:80], _backoff))
             self._connected = False
-            time.sleep(15)
+            # CAPPED BACKOFF (12/6 audit): a fixed 15 s retry hammered a
+            # dead endpoint all night (102 reconnects logged 9/7). Double
+            # the wait per consecutive failure to a 5-minute cap; a
+            # connection that stayed up a minute resets it.
+            if time.monotonic() - _connected_at > 60:
+                _backoff = 15
+            time.sleep(_backoff)
+            _backoff = min(_backoff * 2, 300)
             self.session = "sniper-%d" % int(time.time())   # never reuse an id

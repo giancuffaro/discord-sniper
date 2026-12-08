@@ -50,10 +50,26 @@ const out = lines.map(item => {
     const roomCfg = item && typeof item === "object" && item.cfg
       ? Object.assign({}, cfg, item.cfg) : cfg;
     const s = parseSignal(String(text || ""), roomCfg) || {};
+    /* FULL SIGNAL (12/6, gateway trial): the bridge's gateway intake builds
+     * orders from this output, so it needs every field sendOrder() reads —
+     * caller (relay identity), the resolver flags (needs_loaded/add/position),
+     * reenter, their levels, the second-strike legs (also), pivot digits.
+     * Returning only the audit subset would make the gateway path a weaker
+     * reader than the extension by construction. Older audit consumers read
+     * named fields and are unaffected by the extra keys. */
     return { action: s.action || null, symbol: s.symbol || null, strike: s.strike ?? null,
              side: s.side || null, expiry: s.expiry || null, limit: s.limit ?? null,
              why: s.why || "", matched: s.matched || "", fire: !!s.fire,
-             kind: s.kind || "", direction: s.direction || null };
+             kind: s.kind || "", direction: s.direction || null,
+             pct: s.pct ?? null, qty: s.qty ?? null, caller: s.caller || "",
+             reenter: !!s.reenter, reenter_limit: s.reenter_limit ?? null,
+             named_symbol: s.named_symbol || null,
+             needs_position: !!s.needs_position, needs_loaded: !!s.needs_loaded,
+             needs_add: !!s.needs_add, their_stop: s.their_stop ?? null,
+             their_target: s.their_target ?? null, usd: s.usd ?? null,
+             pivot: s.pivot ?? null, all: !!s.all, warn: s.warn || "",
+             be: !!s.be, swing: !!s.swing,
+             also: Array.isArray(s.also) ? s.also : [] };
   } catch (e) {
     return { action: null, why: "ERR " + String(e).slice(0, 80) };
   }

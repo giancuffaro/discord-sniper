@@ -147,13 +147,20 @@ function voiceTookThis(sig) {
   return VOICE_TOOK.has(base) ||
          (sig.strike != null && VOICE_TOOK.has(base + "|" + sig.strike));
 }
+function _hashTextBg(t) {
+  let h = 5381;
+  const str = String(t || "").replace(/\s+/g, " ").trim();
+  for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+  return h;
+}
 function seenMessage(msg) {
   // mid alone once swallowed embed hydrations: the re-read of a bot row
   // whose embed arrived late shares its mid with the blank first read.
-  // Keying on mid + text LENGTH lets the fuller version through while a
-  // same-length re-sweep stays deduped (embed-race fix, 8/30).
+  // Keying on mid + text HASH (12/6 F-S2; was LENGTH, which made
+  // same-length edits invisible) lets any changed version through while
+  // an unchanged re-sweep stays deduped.
   const key = String(msg.mid
-    ? msg.mid + "|" + String(msg.text || "").length
+    ? msg.mid + "|" + _hashTextBg(msg.text || "") + "|" + ((msg.images || []).length)
     : (msg.channelId + "|" + msg.postedAt + "|" + (msg.author || "") + "|" + msg.text));
   const now = Date.now();
   const prev = RECENT_MSGS.get(key);
@@ -1757,7 +1764,7 @@ async function sendOrder(sig, qty, c, author, postedAt, mid) {
       r = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: payload
+        body: payload, signal: _timeoutSignal(20000)
       });
       lastErr = null;
       break;                       // reached the bridge (ok or refusal) — stop
@@ -2210,11 +2217,17 @@ function looksTradeLike(t) {
 /* Ask the bridge (which holds your Claude key) to READ one missed message into
  * a clean call. Returns the canonical string, or null if the AI is off, can't
  * read it, or anything at all goes wrong — a miss stays a miss, never a crash. */
+// Bounded fetches (12/6 latency S8): an unbounded fetch to a hung bridge
+// stalled the lane forever. AbortSignal.timeout turns a hang into the
+// existing unreachable/refused paths.
+function _timeoutSignal(ms) {
+  try { return AbortSignal.timeout(ms); } catch (e) { return undefined; }
+}
 async function aiRead(text, c) {
   try {
     const r = await fetch(bridgeBaseFrom(c.bridge_url) + "/read", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text })
+      body: JSON.stringify({ text }), signal: _timeoutSignal(35000)
     });
     if (!r.ok) return null;
     const j = await r.json();
@@ -2265,7 +2278,8 @@ async function aiReadImage(images, text, c) {
   try {
     const r = await fetch(bridgeBaseFrom(c.bridge_url) + "/readimage", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ images: images || [], text: text || "" })
+      body: JSON.stringify({ images: images || [], text: text || "" }),
+      signal: _timeoutSignal(50000)
     });
     if (!r.ok) return null;
     const j = await r.json();
@@ -2300,11 +2314,19 @@ function sameUnderlying(a, b) {
  * contract: ticker, strike, side. Returns {agree, ai} — or null when the AI is
  * off or couldn't read, in which case we DON'T block (the regex read stands, as
  * it does today). Only an ACTIVE disagreement holds the trade. */
+const VERIFY_CACHE = new Map();   // hash(text|sym|strike|side) -> {at, verdict}
 async function aiVerify(text, sig, c) {
+  // VERIFY CACHE (12/6 F-S3): the same alert re-read (second tab, sweep
+  // re-emit, gateway comparison) paid a full LLM round trip each time.
+  // The verdict for identical text+contract cannot change inside 10 min.
+  const _ck = _hashTextBg(text) + "|" + (sig.symbol || "") + "|" +
+              (sig.strike ?? "") + "|" + (sig.side || "");
+  const _hit = VERIFY_CACHE.get(_ck);
+  if (_hit && Date.now() - _hit.at < 10 * 60 * 1000) return _hit.verdict;
   try {
     const r = await fetch(bridgeBaseFrom(c.bridge_url) + "/read", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text })
+      body: JSON.stringify({ text }), signal: _timeoutSignal(35000)
     });
     if (!r.ok) return null;
     const j = await r.json();
@@ -2313,7 +2335,13 @@ async function aiVerify(text, sig, c) {
     const tOk = !a.ticker || sameUnderlying(a.ticker, sig.symbol);
     const kOk = a.strike == null || sig.strike == null || Number(a.strike) === Number(sig.strike);
     const sOk = !a.side || !sig.side || String(a.side).toUpperCase() === String(sig.side).toUpperCase();
-    return { agree: tOk && kOk && sOk, ai: a };
+    const verdict = { agree: tOk && kOk && sOk, ai: a };
+    VERIFY_CACHE.set(_ck, { at: Date.now(), verdict });
+    if (VERIFY_CACHE.size > 500) {
+      const cut = Date.now() - 10 * 60 * 1000;
+      for (const [k, v] of VERIFY_CACHE) if (v.at < cut) VERIFY_CACHE.delete(k);
+    }
+    return verdict;
   } catch (e) { return null; }
 }
 
@@ -4240,6 +4268,15 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
         reply({ ok: true }); return;
       }
     }
+    // CANONICALIZE WHOP FIRST (12/6 audit): capture() below stored the RAW
+    // path id ("whop:/firststeptrading/exp_.../app") and canonicalization
+    // ran after — export naming then depended on chan_names.json covering
+    // every raw path variant, and uncovered variants exported as blank-ish
+    // rows. The canonical id is the room's name everywhere from here on.
+    if (String(msg.platform || "") === "whop") {
+      const wroom0 = whopRoomOf(msg.channelId);
+      if (wroom0) msg.channelId = wroom0.id;
+    }
     // Grabber export stores the FULL row text (embeds and all); trading still
     // reads the clean msg.text below.
     if (c.capture) capture(msg.full || msg.text, msg.author, msg.channelId,
@@ -4262,10 +4299,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
     // Bare percentages are progress updates in every Whop room (the verb
     // decides), so that profile applies whether or not the room is named.
     if (String(msg.platform || "") === "whop") {
-      const wroom = whopRoomOf(msg.channelId);
-      if (wroom) { msg.channelId = wroom.id;   // canonical id when we know it
-                   ROOM_MSG_AT[String(wroom.id)] = Date.now();
-                   notePost(String(wroom.id), msg.postedAt); }
+      // channelId was canonicalized before capture (above); just refresh
+      // the room's last-message stamps under the canonical id.
+      ROOM_MSG_AT[String(msg.channelId)] = Date.now();
+      notePost(String(msg.channelId), msg.postedAt);
       c.bare_pct_trims = false;
     }
 
@@ -4509,12 +4546,13 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       const rd = await aiRead(msg.text, c);
       if (rd && rd.canonical) {
         const sig2 = parseSignal(rd.canonical, c);
+        sig2.raw = msg.text;  // caller's words, not the canonical rebuild (12/6)
         if (sig2.action) {
           const conf = rd.confidence;
           const pct = conf ? " (" + Math.round(conf * 100) + "%)" : "";
           // Confidence gate: a shaky read is written down for you to eyeball,
           // never auto-fired. Only a confident read becomes a live signal.
-          if (conf && conf < 0.6) {
+          if (!(conf >= 0.6)) {  // missing/zero confidence HOLDS — never auto-fires (12/6)
             await addLog({ kind: "skipped",
               why: "AI read this as “" + rd.canonical + "” but wasn't sure" + pct +
                    " — held for review, nothing sent. Fire it by hand if it's right.",
@@ -4540,11 +4578,12 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       const ri = await aiReadImage(msg.images, msg.text, c);
       if (ri && ri.canonical) {
         const sig3 = parseSignal(ri.canonical, c);
+        sig3.raw = msg.text || ri.seen || "";  // caption/transcription, not canonical (12/6)
         if (sig3.action) {
           const conf = ri.confidence;
           const pct = conf ? " (" + Math.round(conf * 100) + "%)" : "";
           const sawBit = ri.seen ? " — saw “" + ri.seen.slice(0, 80) + "”" : "";
-          if (conf && conf < 0.6) {
+          if (!(conf >= 0.6)) {  // missing/zero confidence HOLDS — never auto-fires (12/6)
             await addLog({ kind: "skipped",
               why: "📸 read a screenshot as “" + ri.canonical + "” but wasn't sure" +
                    pct + sawBit + " — held for review, nothing sent. Fire it by " +
@@ -4557,6 +4596,23 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
             sig = sig3;
           }
         }
+      }
+    }
+    // STALE RE-CHECK AFTER THE AI READ (12/6): the 3-minute entry refusal
+    // above runs BEFORE the model call, and a slow read can age a fresh call
+    // past the line while it waits. Entries don't fire late — check again now
+    // that the read has landed. Exits and trims still pass at any age.
+    if (sig.action === "OPEN" || sig.action === "ADD") {
+      const _pa2 = Number(msg.postedAt);
+      if (isFinite(_pa2) && _pa2 > 946684800000 &&
+          Date.now() - _pa2 > 3 * 60 * 1000) {
+        await addLog({ kind: "ignored",
+                       what: "stale · " + (sig.caller || msg.author || "?"),
+                       why: "that call aged past 3 minutes during the AI read — " +
+                            "entries don't fire late, so nothing was sent",
+                       text: msg.text, author: msg.author });
+        reply({ ok: true });
+        return;
       }
     }
     // Their new blended average, off the raw parse, BEFORE the resolvers get
@@ -5103,6 +5159,16 @@ function readerHealth(cid, now) {
   }
   return beat ? "heartbeat stale" : "heartbeat not yet verified";
 }
+// F-S9 (12/6): extraction-health alarm. The heartbeat proved the reader
+// was ALIVE while Discord selector rot made every extraction empty —
+// rows existed, observing:true, textOf "" — and nothing said a word
+// until a trade was missed. content.js now ships cumulative counters
+// (rowsHandled/emptyText/sends); per beat we look at the DELTA: rows
+// handled with >50% empty extractions, two beats running, is selector
+// rot until proven otherwise. Alarm once per episode via the popup log.
+const HEALTH_LAST = {};        // channelId -> {rows, empty} at last beat
+const HEALTH_STRIKES = {};     // channelId -> consecutive bad beats
+const HEALTH_ALARMED = {};     // channelId -> alarm already logged
 const REVIVED_AT = {};         // tabId -> last revive, so we don't loop
 const REVIVE_TRIES = {};       // channelId -> reloads in a row with no beat back
 const DETACHED_STRIKE = {};    // tabId -> last "detached" handled (re-inject first, reload on repeat)
@@ -5113,6 +5179,37 @@ chrome.runtime.onMessage.addListener((m, sender) => {
     READER_BEAT[m.channelId] = m.at || Date.now();
     REVIVE_TRIES[m.channelId] = 0;          // it answered — the slate is clean
     if (sender && sender.tab) READER_TAB[m.channelId] = sender.tab.id;
+    // F-S9: extraction-health delta check (see HEALTH_LAST above).
+    try {
+      const h = m.health || {};
+      const rows = Number(h.rowsHandled) || 0;
+      const empty = Number(h.emptyText) || 0;
+      const prev = HEALTH_LAST[m.channelId];
+      HEALTH_LAST[m.channelId] = { rows, empty };
+      if (prev) {
+        const dRows = rows - prev.rows;
+        const dEmpty = empty - prev.empty;
+        if (dRows > 0 && dEmpty / dRows > 0.5) {
+          HEALTH_STRIKES[m.channelId] =
+            (HEALTH_STRIKES[m.channelId] || 0) + 1;
+          if (HEALTH_STRIKES[m.channelId] >= 2
+              && !HEALTH_ALARMED[m.channelId]) {
+            HEALTH_ALARMED[m.channelId] = true;
+            addLog({ kind: "skipped",
+                     author: ROOM_LABELS[m.channelId] || m.channelId,
+                     text: "",
+                     why: "⚠ reader is alive but extracting EMPTY text "
+                          + "from most rows (" + dEmpty + " of " + dRows
+                          + " this beat) — Discord likely changed its "
+                          + "page structure and this room may be missing "
+                          + "calls. Check the room tab." });
+          }
+        } else {
+          HEALTH_STRIKES[m.channelId] = 0;
+          HEALTH_ALARMED[m.channelId] = false;
+        }
+      }
+    } catch (e) { /* health alarm must never break the beat */ }
   }
   if (m.listFound && !m.observing) {
     // 9/9 — THE 662-RELOAD BUG. This used to reload the tab on the first

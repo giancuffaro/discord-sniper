@@ -1,11 +1,17 @@
 import ssl
 import unittest
 
-import paho.mqtt.client as mqtt
+try:
+    import paho.mqtt.client as mqtt
+    import stream_bus
+except ImportError:
+    mqtt = None
+    stream_bus = None
 
-import stream_bus
 
-
+@unittest.skipUnless(
+    mqtt is not None and stream_bus is not None,
+    "paho-mqtt not installed (lives in .venv-stream on the trading PC)")
 class StreamTlsTests(unittest.TestCase):
     def test_paho_context_keeps_verification_and_supports_deferred_handshake(self):
         context = stream_bus.paho_compatible_tls_context()

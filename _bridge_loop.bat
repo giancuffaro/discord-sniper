@@ -30,6 +30,12 @@ if not errorlevel 1 (
   goto loop
 )
 
+rem Roll bridge.log BEFORE the redirect grabs it (12/6 audit): the in-bridge
+rem >40MB rename can never succeed while this loop's redirect holds the file,
+rem and crash-restarts appended forever. Pre-launch is the one moment the
+rem file is free — same trick _run_hidden.vbs uses at 1MB.
+powershell -NoProfile -Command "if ((Test-Path '%~dp0bridge.log') -and ((Get-Item '%~dp0bridge.log').Length -gt 40MB)) { Move-Item -Force '%~dp0bridge.log' '%~dp0bridge.log.old' }" >nul 2>&1
+
 rem Not answering - start it. This BLOCKS until the bridge exits.
 echo [%date% %time%] starting bridge >> "%~dp0bridge.log"
 python "%~dp0bridge.py" >> "%~dp0bridge.log" 2>&1

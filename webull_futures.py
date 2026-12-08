@@ -584,9 +584,18 @@ def request_exit_through_stop(wb, payload):
     return 'replace_requested'
 
 
-def execute(wb, book, order, key, note):
+def execute(wb, book, order, key, note, claimed=False):
     """The whole live futures path: entry, trim, or close. Returns (ok, msg).
-    Sizing is pinned to one contract on purpose — see the file docstring."""
+    Sizing is pinned to one contract on purpose — see the file docstring.
+
+    `claimed` (12/6 audit, H1 sub-fix): the bridge's plan_exit already
+    claimed this CLOSE on the main book before routing here. claim() is
+    the double-sell guard, so a second claim inside execute() returns
+    False — and the old code then skipped finish() entirely, leaving the
+    position FILLED+closing forever after a successful futures close.
+    When the caller passes claimed=True the claim it already holds is
+    the one finished here; extra-account books (never claimed by
+    plan_exit) still claim for themselves."""
     action = order.get("action")
     sym = str(order.get("symbol", "")).upper()
     direction = str(order.get("direction") or "").upper()
@@ -658,7 +667,7 @@ def execute(wb, book, order, key, note):
         oid = _place(wb, contract, side, n)
         note("FUTURES  %s %s x%d (%s)" % (side, contract, n, oid))
         if book is not None:
-            if action == "CLOSE" and book.claim(key):
+            if action == "CLOSE" and (claimed or book.claim(key)):
                 book.finish(key, positions.CLOSED,
                             "closed on their call (futures)", price=None)
             elif action == "TRIM":

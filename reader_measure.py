@@ -341,10 +341,13 @@ def report():
         if (a.get("ai_raw") or {}).get("_error"):
             counts["ai_error"] += 1
             continue
-        usage = (a.get("ai_raw") or {}).get("_usage") or {}
+        usage = ((a.get("ai_raw") or {}).get("_usage_norm")
+                 or (a.get("ai_raw") or {}).get("_usage") or {})
         if not a.get('reused_from'):
-            input_tokens += int(usage.get("input_tokens") or 0)
-            output_tokens += int(usage.get("output_tokens") or 0)
+            input_tokens += int(usage.get("input_tokens")
+                                or usage.get("promptTokenCount") or 0)
+            output_tokens += int(usage.get("output_tokens")
+                                 or usage.get("candidatesTokenCount") or 0)
             latencies.append(a.get("model_ms") or 0)
         ag = a.get("ai") or {}
         flags = context_reader.safety_flags(r, r["prior"], a.get("ai_raw") or {})

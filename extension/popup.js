@@ -952,7 +952,7 @@ let observerDisplay = null;
 const providerKeyEditing = new Set();
 function paintProviderKeys(st) {
   if (st && st.context_observer) observerDisplay = st.context_observer;
-  for (const provider of ["openai", "gemini", "perplexity"]) {
+  for (const provider of ["muse", "openai", "gemini", "perplexity"]) {
     const label = $("provider-" + provider + "-state");
     const input = $("provider-" + provider + "-key");
     const save = document.querySelector('[data-save-provider="' + provider + '"]');

@@ -236,14 +236,16 @@ class LastResort(unittest.TestCase):
 
     def test_anthropic_still_reads_when_it_is_the_only_one_and_is_healthy(self):
         c = cfg(anthropic=True, blocked=False, openai=False, gemini=False)
-        body = mock.Mock()
-        body.read.return_value = (
-            b'{"content":[{"type":"text","text":"{\\"seen_text\\":\\"SPY 660C\\",'
-            b'\\"action\\":\\"OPEN\\",\\"ticker\\":\\"SPY\\"}"}]}')
-        body.__enter__ = lambda s: body
-        body.__exit__ = lambda s, *a: False
-        with mock.patch.object(ai_reader.urllib.request, "urlopen",
-                               return_value=body):
+        # The Anthropic lane rides the shared keep-alive Session now
+        # (12/6 latency S2) — mock the session post, not urllib.
+        resp = mock.Mock()
+        resp.status_code = 200
+        resp.json.return_value = {"content": [{"type": "text", "text":
+            '{"seen_text":"SPY 660C","action":"OPEN","ticker":"SPY"}'}]}
+        sess = mock.Mock()
+        sess.post.return_value = resp
+        with mock.patch.object(observer_providers, "_session",
+                               return_value=sess):
             out = ai_reader.read_image(IMAGES, "", ["SPY"], c)
         self.assertEqual(out["_provider"], "anthropic")
         self.assertEqual(out["_seen_text"], "SPY 660C")

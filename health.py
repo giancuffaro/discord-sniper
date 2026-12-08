@@ -438,9 +438,9 @@ def run_once(trials, quiet=False):
             print("          node IS the parser for every audit tool now.)")
         else:
             print("Node.js: MISSING — scoreboard / replay_check /")
-            print("         audit_history are falling back to signals.py,")
-            print("         the hand-maintained mirror. Their numbers come")
-            print("         from a DIFFERENT parser than the bot uses.")
+            print("         audit_history CANNOT parse (the Python mirror")
+            print("         was deleted 9/9; there is no fallback). They")
+            print("         fail loudly until node is installed.")
 
     dx = dxlink_from_log()
     if not quiet:

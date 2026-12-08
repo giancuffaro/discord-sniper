@@ -76,7 +76,9 @@ def _side_letter(side):
 
 def _strike(v):
     try:
-        return "%g" % float(v)
+        # Fixed-point, never "%g": scientific notation here would make the
+        # same strike compare unequal to itself across two reads.
+        return ("%.10f" % float(v)).rstrip("0").rstrip(".") or "0"
     except (TypeError, ValueError):
         return _text(v)
 

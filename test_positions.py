@@ -108,9 +108,10 @@ class FakeWB:
         self.calls.append(("sell", symbol, qty))
         self.next_id += 1
         oid = str(self.next_id)
-        self.limits[oid] = self.bid
+        _px = float(ref_price) if ref_price else self.bid
+        self.limits[oid] = _px
         self.qtys[oid] = qty
-        return {"what": "SELL", "limit": self.bid, "order_id": oid}
+        return {"what": "SELL", "limit": _px, "order_id": oid}
 
 
 def book(wb, **kw):
@@ -154,12 +155,13 @@ def settle(b, key=K, seconds=3.0):
 
 
 # --- it fills ---------------------------------------------------------------
-wb = FakeWB(fills=True, ask=2.77, bid=2.77)
+wb = FakeWB(fills=False, ask=2.77, bid=2.77)
 b = book(wb)
 b.entry_sent(ORDER, ticket(wb))
 ok(b.state_of(K) == positions.WORKING,
    "the moment the order goes out you do NOT own it, got %s" % b.state_of(K))
 ok(not b.holding(K), "a resting bid must not count as holding")
+wb.fills = True        # now a seller takes it
 settle(b)
 ok(b.state_of(K) == positions.FILLED, "a fill should leave you holding it")
 ok(b.qty_of(K) == 1, "one contract, got %s" % b.qty_of(K))
@@ -212,12 +214,14 @@ snap = b.snapshot()["positions"][K]
 first_stop_id = snap["stop_order_id"]
 ok(abs(snap["fill"] - 3.00) < 0.005, "first fill at 3.00, got %s" % snap["fill"])
 # Second one is cheaper, which is the whole point of averaging in.
+wb.fills = False
 b.entry_sent(ORDER, ticket(wb, limit=2.00, oid="2"))
 ok(b.state_of(K) == positions.WORKING,
    "an add is a resting bid too — it isn't yours until it fills")
 ok(b.qty_of(K) == 1,
    "and while it rests you still hold only the one you already had, got %s"
    % b.qty_of(K))
+wb.fills = True
 settle(b)
 snap = b.snapshot()["positions"][K]
 ok(b.qty_of(K) == 2, "after the add fills you hold two, got %s" % b.qty_of(K))

@@ -315,6 +315,8 @@ class QuoteBus:
                 self._log("quote-bus sweep error: %s" % str(e)[:120])
             took = time.time() - started
             self.last_sweep_ms = took * 1000.0
+            _eff = max(self._sweep_every,
+                       getattr(self, "_chunk_floor", SWEEP_TARGET))
             # SLOW-SWEEP TELL (9/2): if one batched call is eating more than
             # the whole sweep budget, say so once a minute with the number —
             # that's the difference between "bus is slow" and "Webull is slow".
@@ -322,7 +324,7 @@ class QuoteBus:
                 self._slow_said = time.time()
                 self._log("quote sweep took %.2fs (target %.2fs, %d contracts) — Webull HTTP latency, not the bus"
                           % (took, self._sweep_every, len(self._watch)))
-            gap = self._sweep_every - took
+            gap = _eff - took
             if gap > 0:
                 self._stop.wait(gap)
 
@@ -334,12 +336,38 @@ class QuoteBus:
             # Nothing open. Idle cheaply and give the whole budget back.
             self._stop.wait(0.5)
             return
-        if not self.budget.take(1, priority=False, timeout=5.0,
+        # CHUNK-AWARE (12/6 audit M8): the snapshot door takes 20 symbols
+        # per call at 1 call/sec. A 45-contract book is THREE calls, so the
+        # sweep interval floor is ceil(n/20)*1.05s — a flat 1.05s sweep of
+        # 45 contracts fired 171 snapshot calls/min into a 60/min door.
+        # One budget token per CHUNK, prepaid here and honored by the
+        # fetcher's own pacing (no double-count).
+        import math as _math
+        _chunks = max(1, int(_math.ceil(len(occs) / 20.0)))
+        # The floor is per-chunk door time. min() with _sweep_every:
+        # production never runs below SWEEP_TARGET (429 backoff only
+        # raises it), so this is chunks*SWEEP_TARGET there — but a
+        # deliberately faster _sweep_every (the blind-sweep test runs
+        # 0.05s) must not be overridden back to 1.05s, or 30 misses
+        # take 31s and the BLIND tell never fires inside the test.
+        self._chunk_floor = _chunks * min(SWEEP_TARGET, self._sweep_every)
+        if not self.budget.take(_chunks, priority=False, timeout=5.0,
                                 reserve=ORDER_RESERVE):
             return                                       # budget starved
+        _owner = getattr(self._fetch_many, "__self__", None)
+        if _owner is not None:
+            try:
+                _owner._bus_prepaid = _chunks
+            except Exception:                             # noqa: BLE001
+                pass
         try:
             got = self._fetch_many(occs) or {}
         except Exception as e:                           # noqa: BLE001
+            if _owner is not None:
+                try:
+                    _owner._bus_prepaid = 0
+                except Exception:                         # noqa: BLE001
+                    pass
             if "429" in str(e) or "TOO_MANY" in str(e).upper():
                 self._on_429()
             else:
@@ -400,8 +428,9 @@ class QuoteBus:
     def _recover(self):
         if time.time() < self._backoff_until:
             return
-        if self._sweep_every > SWEEP_TARGET:
-            self._sweep_every = max(SWEEP_TARGET, self._sweep_every * 0.8)
+        _floor = getattr(self, "_chunk_floor", SWEEP_TARGET)
+        if self._sweep_every > _floor:
+            self._sweep_every = max(_floor, self._sweep_every * 0.8)
 
     # ---- for the popup -------------------------------------------------
     def status(self):

@@ -289,8 +289,14 @@ class Pullback:
                                     p = {}
                                 st = str(p.get("state") or "")
                                 if st == "filled" and int(p.get("qty") or 0) > 0:
-                                    generation = (p.get("order_id"),
-                                                  p.get("sent_at"), p.get("occ"))
+                                    # Generation = (sent_at, occ) ONLY
+                                    # (12/6 audit M6): order_id changes on
+                                    # every room ADD, and including it made
+                                    # the first add silently retire this
+                                    # exit watcher. sent_at+occ identify
+                                    # the trade across adds.
+                                    generation = (p.get("sent_at"),
+                                                  p.get("occ"))
                                     log_ledger("filled", order, target,
                                                p.get("fill"))
                                     break
@@ -333,9 +339,15 @@ class Pullback:
             if generation is not None and self.position_fn is not None:
                 try:
                     p = self.position_fn(order) or {}
-                    current = (p.get("order_id"), p.get("sent_at"), p.get("occ"))
+                    current = (p.get("sent_at"), p.get("occ"))
                     if (p.get("state") != "filled" or int(p.get("qty") or 0) <= 0
                             or current != generation):
+                        self.note("PULLBACK %s: underlying exit watcher "
+                                  "standing down — position is %s "
+                                  "(qty %s), not the filled trade it "
+                                  "entered with. The bracket/watchdog "
+                                  "still guards the option."
+                                  % (sym, p.get("state"), p.get("qty")))
                         return
                 except Exception:                       # noqa: BLE001
                     continue
@@ -362,10 +374,31 @@ class Pullback:
                           % (sym, why, str(msg)[:160]))
                 if ok:
                     return
-                # A refused close (already flat, market closed) ends the watch
-                # too — retrying a close forever against a flat book just
-                # spams the log.
-                return
+                # M5 (12/6 audit): an UNCONFIRMED close is not a finished
+                # exit. This watcher used to return after any close
+                # attempt, abandoning the trade to the wider premium stop
+                # exactly when the stock-level stop had fired. Stand down
+                # only when the position is actually gone; while it is
+                # still FILLED, stay in the loop — the level check above
+                # re-arms the retry on the next poll for as long as the
+                # stock stays through the level, bounded by the
+                # management window.
+                _still = False
+                if self.position_fn is not None:
+                    try:
+                        _p = self.position_fn(order) or {}
+                        _still = (_p.get("state") == "filled"
+                                  and int(_p.get("qty") or 0) > 0)
+                    except Exception:                   # noqa: BLE001
+                        _still = False
+                if not _still:
+                    self.note("PULLBACK %s: close not confirmed and the "
+                              "position is no longer filled — standing "
+                              "down." % sym)
+                    return
+                self.note("PULLBACK %s: close not confirmed — still "
+                          "holding, watcher stays armed and will retry "
+                          "while the stock is through the level." % sym)
         self.note("PULLBACK %s: management window ended with neither level hit "
                   "— the normal bracket/watchdog still guards the option." % sym)
 

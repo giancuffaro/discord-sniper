@@ -841,6 +841,13 @@ class Book:
                 "key": key,
                 "live": is_live,
                 "paper": is_paper,
+                # WHICH EARS HEARD IT (12/6, gateway trial): "gateway" or
+                # "discord-extension". Rides to the FILLED line and the
+                # telemetry row so the trial can score fills per path.
+                # An add keeps the ORIGINAL entry's source — the position
+                # was opened by that path, whatever heard the add.
+                "source": (prev.get("source") if adding
+                           else order.get("source")) or "discord-extension",
                 "room": order.get("room") or prev.get("room"),
                 "who": who if not adding else (prev.get("who") or who),
                 "symbol": sym,
@@ -1258,14 +1265,31 @@ class Book:
         number newly adopted."""
         rows = broker_rows or []
         added = 0
+        def _contract_id(sym_, side_, strike_, expiry_, live_):
+            try:
+                _k = round(float(strike_), 3) if strike_ is not None else None
+            except (TypeError, ValueError):
+                _k = None
+            _sd = str(side_ or "").upper()[:1] or None
+            _x = str(expiry_ or "")[:10] or None
+            return (sym_, _sd, _k, _x, bool(live_))
         with self._lock:
             have = set()
             for p in self._pos.values():
                 if p.get("state") in (WORKING, FILLED):
-                    have.add(str(p.get("symbol") or "").upper())
+                    # CONTRACT-keyed, not symbol-keyed (12/6 audit H7):
+                    # symbol-blind adoption hid every broker contract on
+                    # a symbol the book already tracked — orphaned bids
+                    # and second strikes stayed invisible forever.
+                    have.add(_contract_id(
+                        str(p.get("symbol") or "").upper(), p.get("side"),
+                        p.get("strike"), p.get("expiry"), p.get("live")))
         for b in rows:
             sym = str(b.get("symbol") or "").upper()
-            if not sym or sym in have:
+            if not sym:
+                continue
+            if _contract_id(sym, b.get("side"), b.get("strike"),
+                            b.get("expiry"), b.get("live")) in have:
                 continue
             qty = int(b.get("qty") or 0)
             if qty <= 0:
@@ -1327,6 +1351,22 @@ class Book:
                                 continue
                         except (TypeError, ValueError):
                             continue
+                        # SIDE + EXPIRY must match too (12/6 audit M15):
+                        # symbol+strike+qty alone let a same-strike PUT
+                        # (or next week's contract) be "completed" as
+                        # this trade's phantom exit.
+                        _bs = str(b.get("side") or "").upper()[:1]
+                        _qs = str(_q.get("side") or "").upper()[:1]
+                        if _bs and _qs and _bs != _qs:
+                            continue
+                        if b.get("expiry") and _q.get("expiry"):
+                            try:
+                                from webull_options import expiry_to_date as _e2d2
+                                if _e2d2(b.get("expiry")) != _e2d2(_q.get("expiry")):
+                                    continue
+                            except Exception:               # noqa: BLE001
+                                if str(b.get("expiry"))[:10] != str(_q.get("expiry"))[:10]:
+                                    continue
                         phantom = dict(_q)
                         break
             if phantom:
@@ -1437,7 +1477,11 @@ class Book:
                 fill = float(fill) if fill not in (None, "") else None
             except (TypeError, ValueError):
                 fill = None
-            key = key_of("?", sym)
+            # Contract-qualified adoption key (H7): two contracts on one
+            # symbol adopt as two positions. find_key's symbol fallback
+            # still resolves bare exits by symbol.
+            key = key_of("?", sym, b.get("strike"), b.get("side"),
+                         b.get("expiry"))
             # WHICH account the row came from decides everything downstream:
             # a sandbox leftover adopted as "live" routes its trims/closes to
             # the REAL account, which doesn't hold it — Webull reads the sell
@@ -1487,7 +1531,8 @@ class Book:
                     "closing": False, "watching": False, "blind": False,
                     "adopted": True,
                 }
-            have.add(sym)
+            have.add(_contract_id(sym, b.get("side"), b.get("strike"),
+                                  b.get("expiry"), row_live))
             added += 1
             self._event(key, "adopted",
                         "%s x%d picked up from your Webull %s account — %s"
@@ -1550,7 +1595,7 @@ class Book:
         deadline = time.time() + self.fill_seconds
         try:
             while time.time() < deadline:
-                time.sleep(min(2.0, self.poll_seconds))
+                # PROBE BEFORE SLEEP (12/6 latency S5).
                 with self._lock:
                     p = self._pos.get(key)
                     if not p or p["state"] != WORKING:
@@ -1567,11 +1612,32 @@ class Book:
                 if state == FILLED:
                     self._became_filled(key, filled_qty or want, avg or limit)
                     return
+                if state == "partial" and int(filled_qty or 0) > 0:
+                    # PARTIAL FILL = OWNED CONTRACTS (12/6 audit M2).
+                    if _wb is not None and oid:
+                        try:
+                            _wb.cancel(oid)
+                        except Exception:               # noqa: BLE001
+                            pass
+                        _cx = self._await_cancel(_wb, oid)
+                        if _cx:
+                            _cs, _cfq, _cavg = _cx
+                            if int(_cfq or 0) > 0:
+                                filled_qty, avg = _cfq, _cavg or avg
+                    self._event(key, "update",
+                                "%s — partial fill: %d of %d filled; the "
+                                "rest was pulled and the filled part is "
+                                "protected now." % (p["symbol"],
+                                                    int(filled_qty or 0),
+                                                    int(want or 0)))
+                    self._became_filled(key, filled_qty, avg or limit)
+                    return
                 if state == "dead":
                     self._became_nofill(key, "Webull cancelled or rejected it, "
                                         "or there was never a price to bid "
                                         "with")
                     return
+                time.sleep(min(2.0, self.poll_seconds))
         except Exception as e:                          # noqa: BLE001
             # The watcher died. Whatever went wrong, a bid may not sit in
             # "waiting for a seller" forever — that's how a garbage entry
@@ -2317,11 +2383,23 @@ class Book:
                     und_s = " · %s @ %.2f" % (sym, float(_u))
             except Exception:                           # noqa: BLE001
                 und_s = ""
+        _who_s = ""
+        try:
+            _rm = str(p.get("room_label") or p.get("room") or "").strip()
+            _who = str(p.get("who") or p.get("trader") or "").strip()
+            if _rm or _who:
+                _who_s = " · %s%s" % (_rm, (" · " + _who) if _who else "")
+        except Exception:                               # noqa: BLE001
+            _who_s = ""
+        # Gateway fills say so at the END of the line (12/6): every parser
+        # of this line reads the front, so the tag can never shift a field.
+        _src_s = " [gateway]" if str(p.get("source") or "") == "gateway" else ""
         self._event(key, "filled",
-                    "%s — filled %s at %.2f%s%s%s%s" % (sym, qty, float(price),
+                    "%s — filled %s at %.2f%s%s%s%s%s%s" % (sym, qty, float(price),
                                                         "" if first else
                                                         " (now holding %d)" % total,
-                                                        und_s, money, assumed))
+                                                        und_s, money, assumed,
+                                                        _who_s, _src_s))
         # TELEMETRY (9/6) — the row goes out HERE, last, after the cost
         # ledger is committed and after the underlying has been read, so it
         # carries everything the entry knew. Enqueue only: a non-blocking put
@@ -2387,6 +2465,12 @@ class Book:
             # Only the new contracts failed to arrive.
             if p["qty"] > 0:
                 p["state"] = FILLED
+                # WATCHDOG RESTART (12/6 audit H4): the watchdog retired
+                # itself when the state left FILLED for the add, and
+                # nothing restarted it — the ratchet and soft stop were
+                # dead for the rest of the trade.
+                p["watching"] = False
+                self._start_watchdog_locked(key, p)
                 self._event(key, "nofill",
                             "%s — the add didn't fill (%s). You still hold %d."
                             % (sym, why, p["qty"]))
@@ -2427,10 +2511,16 @@ class Book:
             return
         base = fill
         try:
-            if stop and self.stop_pct:
-                # a synthetic fill so "-stop_pct% of fill" recreates the
-                # CURRENT stop level exactly, ratchet progress included
-                base = float(stop) / (1.0 - self.stop_pct / 100.0)
+            # Synthetic fill with the SAME pct _arm_stop will use (25 for
+            # premium swings, else stop_pct) — the old stop_pct-only base
+            # recreated a swing's stop at the scalp level (H2).
+            with self._lock:
+                _pr = self._pos.get(key) or {}
+                _pct_r = (25.0 if (_pr.get("swing")
+                                   and not _pr.get("their_stop"))
+                          else self.stop_pct)
+            if stop and _pct_r:
+                base = float(stop) / (1.0 - _pct_r / 100.0)
         except Exception:                               # noqa: BLE001
             base = fill
         if not base:
@@ -2533,11 +2623,40 @@ class Book:
             _ps = self._pos.get(key) or {}
             _pct = (25.0 if (_ps.get("swing") and not _ps.get("their_stop"))
                     else self.stop_pct)
+            # PRESERVE LOCKED GAINS (12/6 audit H2): every re-arm path
+            # (ADD fill, rearm_missing, overnight, restore) used to reprice
+            # at initial -stop_pct, discarding what the ratchet had locked
+            # — and ratchet_locked_pct stayed set, so the ratchet never
+            # re-tightened until the next rung. The stop a re-arm places is
+            # now max(initial, existing stop, soft stop): a re-arm can
+            # tighten or hold, never loosen.
+            # Preserve only what the RATCHET locked (or a soft stop it
+            # wanted): a plain initial stop on an averaging-in add must
+            # still rebase to the blended fill's -pct, or the stop ends
+            # up a few percent under the blend and scratches the trade.
+            _preserved = 0.0
+            try:
+                _preserved = max(_preserved, float(_ps.get("soft_stop") or 0))
+            except (TypeError, ValueError):
+                pass
+            try:
+                _cur_stop = float(_ps.get("stop") or 0)
+            except (TypeError, ValueError):
+                _cur_stop = 0.0
+            # Ratchet-locked, or a breakeven-or-better lock set by the
+            # ladder/BE tactics: either way the level was EARNED and a
+            # re-arm must not hand it back.
+            if (_ps.get("ratchet_locked_pct") is not None
+                    or (_cur_stop and float(fill or 0) > 0
+                        and _cur_stop >= float(fill) - _tick_step(float(fill), sym))):
+                _preserved = max(_preserved, _cur_stop)
         stop_price = max(0.01, float(_tick_round(
             float(fill) * (1 - _pct / 100), sym)))
         if stop_price >= float(fill) - 1e-9:
             _stp = _tick_step(float(fill), sym)
             stop_price = max(0.01, round(float(fill) - _stp, 2))
+        if _preserved > stop_price:
+            stop_price = max(0.01, float(_tick_round(_preserved, sym)))
         oid = None
         with self._lock:
             p = self._pos.get(key)
@@ -2556,7 +2675,7 @@ class Book:
                 # (7.50) — a 6% stop wearing 10% clothes. When the born stop
                 # sits tighter than the fill deserves, cancel it (below, via
                 # the normal path) and place a fresh one off the FILL.
-                if _bs > stop_price + 0.02:
+                if _bs > stop_price + 0.02 or _bs < stop_price - 0.02:
                     old = str(born)
                     p["bracket_stop_id"] = None
                     # Print the TRUE percent of the tick-rounded price, not
@@ -2587,7 +2706,18 @@ class Book:
             # "ratchet couldn't move the resting stop" 417 of the day —
             # AAPL's +30% lock failed eight times in a row over this race
             # and gave back ~$19 of locked profit.
-            if old:
+            _replaced = False
+            if old and hasattr(wb, "replace_stop"):
+                # REPLACE FIRST (12/6 audit L3): modify in place so there
+                # is never a naked window between cancel and place.
+                try:
+                    oid, stop_price = wb.replace_stop(
+                        old, sym, side, strike, expiry, qty, fill,
+                        stop_price=stop_price)
+                    _replaced = True
+                except Exception:                       # noqa: BLE001
+                    oid = None
+            if old and not _replaced:
                 try:
                     wb.cancel(old)
                 except Exception:                       # noqa: BLE001
@@ -2598,9 +2728,10 @@ class Book:
                     pass
             try:
                 try:
-                    oid, stop_price = wb.place_stop(sym, side, strike, expiry,
-                                                    qty, fill,
-                                                    stop_price=stop_price)
+                    if not _replaced:
+                        oid, stop_price = wb.place_stop(
+                            sym, side, strike, expiry, qty, fill,
+                            stop_price=stop_price)
                 except Exception as e0:                 # noqa: BLE001
                     # "can't hold a resting stop" is nearly always an older
                     # order still sitting on the contract. Clear it and try
@@ -2634,8 +2765,10 @@ class Book:
                 _pa = ((1 - stop_price / float(fill)) * 100
                        if float(fill or 0) > 0 else self.stop_pct)
                 self._event(key, "stop-set",
-                            "%s — stop resting at Webull at %.2f (-%.0f%% from "
-                            "%.2f)" % (sym, stop_price, _pa, fill))
+                            "%s — stop resting at Webull at %.2f (%s%.0f%% "
+                            "from %.2f)" % (sym, stop_price,
+                                            "-" if _pa >= 0 else "+",
+                                            abs(_pa), fill))
             except Exception as e:                      # noqa: BLE001
                 # Not fatal, and it must not read as if you're unprotected —
                 # the watchdog below is still running.
@@ -2687,8 +2820,9 @@ class Book:
             _pa = ((1 - stop_price / float(fill)) * 100
                    if float(fill or 0) > 0 else self.stop_pct)
             self._event(key, "stop-set",
-                        "%s — pretend stop at %.2f (-%.0f%% from %.2f)"
-                        % (sym, stop_price, _pa, fill))
+                        "%s — pretend stop at %.2f (%s%.0f%% from %.2f)"
+                        % (sym, stop_price, "-" if _pa >= 0 else "+",
+                           abs(_pa), fill))
 
     def _start_watchdog_locked(self, key, p=None):
         """Start exactly one watchdog generation for ``key``.
@@ -2731,7 +2865,8 @@ class Book:
                 generation = int(_initial.get("watch_generation") or 0)
         try:
           while True:
-            time.sleep(self.poll_seconds)
+            time.sleep(min(self.poll_seconds, 0.5) if _bus is not None
+                       else self.poll_seconds)
             with self._lock:
                 p = self._pos.get(key)
                 if (not p or p["state"] != FILLED or p.get("closing")
@@ -2972,7 +3107,7 @@ class Book:
             self._retire_watchdog(key, generation)
 
 
-    def _gone_at_broker(self, wb, sym, side, strike):
+    def _gone_at_broker(self, wb, sym, side, strike, expiry=None):
         """Does the broker still show this contract at all? The 8/18 morning
         in one question: MSFT/NVDA/VXX 'stop FAILED to sell' walls were the
         watchdog racing its own RESTING stop — the stop had already sold at
@@ -2986,6 +3121,8 @@ class Book:
             side_word = ("CALLS" if str(side or "").upper().startswith("C")
                          else "PUTS")
             held = wb.positions() or []
+            if getattr(wb, "last_read_ok", True) is False:
+                return False
             # positions() NEVER raises — on a throttle/timeout/bad body it
             # hands back an EMPTY LIST, which is indistinguishable from "the
             # account is flat". The except-guard below can therefore never
@@ -2995,7 +3132,7 @@ class Book:
             # the broker still held it — the 13:57 adoption sweep found it
             # sitting there. Empty is DOUBT, and doubt means still held.
             if not held:
-                return False
+                return True
             for p in held:
                 if str(p.get("symbol") or "").upper() != str(sym or "").upper():
                     continue
@@ -3007,6 +3144,14 @@ class Book:
                         continue
                 except (TypeError, ValueError):
                     pass
+                if expiry and p.get("expiry"):
+                    try:
+                        from webull_options import expiry_to_date as _e2d
+                        if _e2d(p.get("expiry")) != _e2d(expiry):
+                            continue
+                    except Exception:                   # noqa: BLE001
+                        if str(p.get("expiry"))[:10] != str(expiry)[:10]:
+                            continue
                 if int(p.get("qty") or 0) > 0:
                     return False    # still holding — the failure is real
             return True             # nothing left — something already sold it
@@ -3034,6 +3179,12 @@ class Book:
 
     def _sell_confirmed(self, wb, key, occ, sym, side, strike, expiry, qty,
                         ref):
+        ok, px, _filled = self._sell_confirmed_qty(
+            wb, key, occ, sym, side, strike, expiry, qty, ref)
+        return ok, px
+
+    def _sell_confirmed_qty(self, wb, key, occ, sym, side, strike, expiry,
+                            qty, ref, urgent=True, first_deadline=25):
         """Sell URGENTLY (crossing the bid) and report True only when the
         broker says FILLED. The 8/21 CLF stop (and MP, and TSLA before it):
         a stop's sell was ACCEPTED, recorded as a fill, and never actually
@@ -3046,17 +3197,21 @@ class Book:
         fill_value = 0.0
         for _attempt in (0, 1):
             r = self._sell_retry(wb, key, sym, side, strike, expiry, remaining,
-                                 ref_price=ref, urgent=True)
+                                 ref_price=ref,
+                                 urgent=urgent or _attempt > 0)
             oid = r.get("order_id")
             px_fallback = r.get("limit") or ref
             if not oid:
-                return False, None       # acceptance without an id is not a fill
+                return False, None, filled_total
             order_filled = 0
             order_avg = None
             terminal = None
-            deadline = time.time() + 25
+            deadline = time.time() + (first_deadline if _attempt == 0 else 25)
+            _waits = [0.0, 0.5, 1.0, 2.0, 3.0]
+            _wi = 0
             while time.time() < deadline:
-                time.sleep(3)
+                time.sleep(_waits[min(_wi, len(_waits) - 1)])
+                _wi += 1
                 try:
                     state, fq, avg = wb.order_status(oid)
                 except Exception:               # noqa: BLE001
@@ -3076,16 +3231,14 @@ class Book:
                 got = min(remaining, max(order_filled, remaining))
                 filled_total += got
                 fill_value += got * float(order_avg or px_fallback)
-                return True, fill_value / filled_total
+                return True, fill_value / filled_total, filled_total
             try:
                 wb.cancel(oid)
             except Exception:                   # noqa: BLE001
                 pass
-            # Cancellation must resolve before a retry. The broker's filled
-            # quantity determines the remainder; unknown status stops here.
             _cx = self._await_cancel(wb, oid)
             if not _cx:
-                return False, None       # may still fill; never overlap another sell
+                return False, None, filled_total
             _state, _fq, _avg = _cx
             order_filled = max(order_filled, int(_fq or 0))
             if _avg:
@@ -3096,14 +3249,16 @@ class Book:
                 fill_value += got * float(order_avg or px_fallback)
                 remaining -= got
             if str(_state) == "filled" or remaining <= 0:
-                return True, fill_value / max(1, filled_total)
+                return True, fill_value / max(1, filled_total), filled_total
             try:
                 _a, _b, _ = wb.ask_bid(occ)
                 if _b and float(_b) > 0:
                     ref = float(_b)             # round 2 prices off NOW
             except Exception:                   # noqa: BLE001
                 pass
-        return False, None
+        return (filled_total >= int(qty),
+                (fill_value / filled_total) if filled_total else None,
+                filled_total)
 
     def _sell_retry(self, wb, key, sym, side, strike, expiry, qty, **kw):
         """Sell, and if Webull refuses because something is still resting
@@ -3294,7 +3449,7 @@ class Book:
             # spacing, so the cheap lever is sizing/filtering, not the ratchet.
             # MIN_RUNG_TICKS=4 floors the 2% rung so it never goes sub-tick on
             # a nickel-tick name. See ratchet_tiers.py.
-            locked = tier_locked_pct(gain, fill)
+            locked = tier_locked_pct(gain, fill, p.get("symbol"))
             if locked is None:
                 return           # hasn't reached the first rung yet
             # ANTI-CLIP IS OFF ENTIRELY RIGHT NOW (9/4, his call): "I just
@@ -3355,7 +3510,8 @@ class Book:
             _ask = p.get("last_ask")
             new_stop = ratchet_stop_price(fill, locked, bid=bid, ask=_ask,
                                           current_stop=p.get("stop"),
-                                          direction=dirn)
+                                          direction=dirn,
+                                          symbol=p.get("symbol"))
             if new_stop is None:
                 return
             sym, side = p["symbol"], p.get("side")
@@ -3376,6 +3532,13 @@ class Book:
                         "%.2f (locked +%.0f%%)" % (sym, gain, new_stop, locked))
             return
         if wb is None:
+            return
+        # REFUSAL BACKOFF (12/6 audit): a persistently refusing broker used
+        # to get a cancel+place attempt every watchdog pass (5 s) forever.
+        # The soft stop recorded below guards locally during the gap, so
+        # waiting 60 s between broker attempts costs no protection — the
+        # same retry_seconds rearm_missing_stops already uses.
+        if time.time() < float(p.get("ratchet_retry_after") or 0):
             return
         _cancelled_old = False
         try:
@@ -3429,14 +3592,36 @@ class Book:
                     _prev = q.get("soft_stop")
                     if _prev is None or float(new_stop) > float(_prev):
                         q["soft_stop"] = float(new_stop)
+                    q["ratchet_fails"] = int(q.get("ratchet_fails") or 0) + 1
+                    q["ratchet_retry_after"] = time.time() + 60
             return
+        _resize = False
         with self._lock:
             q = self._pos.get(key)
-            if q is not None:
+            if q is None or q.get("state") != FILLED or q.get("closing"):
+                _discard_oid = new_oid
+            else:
+                _discard_oid = None
+                _resize = int(q.get("qty") or 0) != qty
                 q["stop"] = placed
                 q["stop_order_id"] = new_oid
                 q["ratchet_locked_pct"] = locked
-                q.pop("soft_stop", None)   # a real resting stop supersedes it
+                q.pop("soft_stop", None)
+                q.pop("ratchet_retry_after", None)
+                q.pop("ratchet_fails", None)
+        if _discard_oid:
+            try:
+                wb.cancel(_discard_oid)
+            except Exception:                       # noqa: BLE001
+                pass
+            return
+        if _resize:
+            try:
+                self._arm_stop(key, side, strike, expiry,
+                               self.qty_of(key), fill)
+            except Exception:                       # noqa: BLE001
+                pass
+            return
         # Say where the stop REALLY rests (9/11, CPS): the ladder asked for
         # breakeven 0.65 but place_stop clamped it a tick under the bid to
         # 0.60, and this line still printed "locked in +0%, can't go red".
@@ -3588,27 +3773,39 @@ class Book:
         # the book. Refused/unreachable -> nothing recorded, said out loud.
         # Futures keep their own execution path; the dry-run sim is untouched.
         if real0 and not fut0 and wb0 is not None:
+            # TRIM IN FLIGHT (12/6 audit M3): claim() stands down while
+            # this flag is up, so the watchdog can't sell the remainder
+            # on top of the trim's contracts mid-flight.
+            with self._lock:
+                _pt = self._pos.get(key)
+                if _pt is not None:
+                    _pt["trimming"] = True
             try:
-                try:
-                    self._sell_retry(wb0, key, sym0, side0, strike0, expiry0, n,
-                                     ref_price=price)
-                except TypeError:
-                    self._sell_retry(wb0, key, sym0, side0, strike0, expiry0, n)
-                # BROKER PRICE, NOT THE BID (9/3, WMT): the trim was written
-                # down at p["last_bid"] — WMT sold at the broker for 2.21 and
-                # the book recorded 2.17, so a +$4 trade journaled as +$0.
-                # Same lesson as the 8/27 phantom exit: ask what it ACTUALLY
-                # sold for. Only overwrite on a sane answer; the bid stands
-                # if the broker can't say.
+                # CONFIRMED TRIM (12/6 audit H3): acceptance is not a
+                # fill. The trim sells at the ask first (his pricing
+                # preference), verifies the fill, reprices urgent once,
+                # and books ONLY what actually filled.
+                _occ0 = None
+                with self._lock:
+                    _occ0 = (self._pos.get(key) or {}).get("occ")
+                _ok_t, _px_t, _filled_t = self._sell_confirmed_qty(
+                    wb0, key, _occ0, sym0, side0, strike0, expiry0, n,
+                    price, urgent=False, first_deadline=12)
+                if _filled_t <= 0:
+                    raise RuntimeError("trim sell accepted but never filled")
+                if _filled_t < n:
+                    self._event(key, "update",
+                                "%s — trim filled %d of %d; booking only "
+                                "what sold." % (sym0, _filled_t, n))
+                    n = _filled_t
+                if _px_t and float(_px_t) > 0:
+                    price = float(_px_t)
+                # BROKER PRICE cross-check (9/3, WMT) stays as a sanity
+                # net over the confirmed average.
                 try:
                     _real = wb0.last_sell_fill(sym0, side0, strike0, expiry0,
                                                since=time.time() - 120)
                     if _real and float(_real) > 0 and abs(float(_real) - price) < max(0.5, price * 0.5):
-                        if abs(float(_real) - price) >= 0.005:
-                            self._event(key, "update",
-                                        "%s — the broker filled that trim at %.2f, "
-                                        "not the %.2f bid I quoted; using the real "
-                                        "fill" % (sym0, float(_real), price))
                         price = float(_real)
                 except Exception:                       # noqa: BLE001
                     pass
@@ -3630,6 +3827,10 @@ class Book:
                             "%s — their trim did NOT sell at the broker (%s). "
                             "Nothing recorded — the book still shows what you "
                             "really hold." % (sym0, str(e)[:120]))
+                with self._lock:
+                    _pt = self._pos.get(key)
+                    if _pt is not None:
+                        _pt.pop("trimming", None)
                 # The failed trim pulled the resting stop on the way in —
                 # put it straight back if the position survived (8/18).
                 try:
@@ -3672,11 +3873,34 @@ class Book:
                     self.realised_assumed += pl
             left = p["qty"]
             sym = p["symbol"]
+        with self._lock:
+            _pt = self._pos.get(key)
+            if _pt is not None:
+                _pt.pop("trimming", None)
         self._event(key, "trimmed",
                     "%s — %s sold %d at %.2f (%s$%.0f on those), still holding "
                     "%d%s" % (sym, why, n, price, "+" if pl >= 0 else "-",
                               abs(pl), left,
                               "" if left else " — that trim was the lot"))
+        # STOP RESIZE (12/6 audit H3): the resting stop still carries the
+        # PRE-trim qty (or was pulled by the sell's retry). Re-arm at the
+        # preserved level for exactly what's left — or pull it entirely
+        # when nothing is left, so no orphan sell rests against a flat
+        # contract.
+        if real0 and not fut0 and wb0 is not None:
+            if left > 0:
+                try:
+                    self._arm_stop(key, side0, strike0, expiry0, left, fill)
+                except Exception:                       # noqa: BLE001
+                    pass
+            else:
+                with self._lock:
+                    _so = (self._pos.get(key) or {}).get("stop_order_id")
+                if _so:
+                    try:
+                        wb0.cancel(_so)
+                    except Exception:                   # noqa: BLE001
+                        pass
         if left == 0:
             # Their trims walked the whole position out the door. That's a
             # finished trade, and it should say so rather than sit at qty 0.
@@ -3695,6 +3919,8 @@ class Book:
         with self._lock:
             p = self._pos.get(key)
             if not p or p["state"] != FILLED or p.get("closing"):
+                return False
+            if p.get("trimming"):
                 return False
             p["closing"] = True
             p.pop("pulled_stop", None)
@@ -3828,6 +4054,7 @@ class Book:
                 p["closed_at"] = time.time()
             wb = self._wbfor(p)
         self._unreserve(key)
+        _race_filled = False
         if oid and wb is not None and not self._sim(p):
             try:
                 wb.cancel(oid)
@@ -3852,15 +4079,43 @@ class Book:
                                                 wb=wb,
                                                 paper=bool(p.get("paper")))
                     if _st == FILLED and (_fq is None or _fq):
+                        # RACE-FILL ON AN ADD (12/6 audit H10): _fq is the
+                        # ADD order's filled qty, not the position's.
+                        # Overwriting qty with it erased the contracts
+                        # already held. Total = held_before + add_filled,
+                        # fill blended, cost/entries booked like a fill.
+                        _add_fq = int(_fq) if _fq is not None else int(
+                            p.get("want_qty") or 1)
+                        _race_px = float(_px) if _px else float(
+                            p.get("limit") or p.get("fill") or 0)
                         with self._lock:
                             p2 = self._pos.get(key)
                             if p2 is not None:
+                                _old_q = int(p2.get("qty") or 0)
+                                _old_f = float(p2.get("fill") or 0)
+                                _total = _old_q + _add_fq
                                 p2["state"] = FILLED
-                                p2["qty"] = int(_fq or p2.get("qty") or 1)
-                                if _px:
-                                    p2["fill"] = float(_px)
+                                p2["qty"] = _total
+                                if _race_px:
+                                    p2["fill"] = round(
+                                        ((_old_f * _old_q)
+                                         + (_race_px * _add_fq))
+                                        / max(1, _total), 4) if _old_q else _race_px
+                                    if p2.get("kind") != "future":
+                                        p2["cost"] = float(
+                                            p2.get("cost") or 0) + (
+                                            _race_px * float(
+                                                p2.get("mult") or 100)
+                                            * _add_fq)
+                                    p2.setdefault("entries", []).append(
+                                        {"t": time.time(), "qty": _add_fq,
+                                         "price": round(_race_px, 4)})
                                 p2.pop("closed_at", None)
-                        held = int(_fq or 1)
+                                _race_total = _total
+                            else:
+                                _race_total = held + _add_fq
+                        held = _race_total
+                        _race_filled = True
                         self._event(key, "update",
                                     "%s — the cancel LOST the race: the bid "
                                     "filled at %s before the pull landed. "
@@ -3878,7 +4133,7 @@ class Book:
             # bracket stop that was born with the order. An order probe can
             # lie (throttled, renamed endpoint, unknown); the positions list
             # cannot. Ask it before saying "you own nothing".
-            if not held and wb is not None and not self._sim(p):
+            if not _race_filled and wb is not None and not self._sim(p):
                 try:
                     _before = p.get("account_qty_before")
                     if _before is not None:
@@ -3888,21 +4143,63 @@ class Book:
                     else:
                         _q, _fill = 0, None
                     if _q > 0:
+                        # _q is the account DELTA attributable to this
+                        # order (H10): on an add it stacks on held_before.
                         with self._lock:
                             p3 = self._pos.get(key)
                             if p3 is not None:
+                                _old_q = int(p3.get("qty") or 0)
+                                _old_f = float(p3.get("fill") or 0)
+                                _total = _old_q + _q
                                 p3["state"] = FILLED
-                                p3["qty"] = _q
+                                p3["qty"] = _total
                                 if _fill:
-                                    p3["fill"] = float(_fill)
+                                    _fp = float(_fill)
+                                    p3["fill"] = round(
+                                        ((_old_f * _old_q) + (_fp * _q))
+                                        / max(1, _total), 4) if _old_q else _fp
+                                    if p3.get("kind") != "future":
+                                        p3["cost"] = float(
+                                            p3.get("cost") or 0) + (
+                                            _fp * float(p3.get("mult") or 100)
+                                            * _q)
+                                    p3.setdefault("entries", []).append(
+                                        {"t": time.time(), "qty": _q,
+                                         "price": round(_fp, 4)})
                                 p3.pop("closed_at", None)
-                        held = _q
+                                _race_total = _total
+                            else:
+                                _race_total = held + _q
+                        held = _race_total
+                        _race_filled = True
                         self._event(key, "update",
                                     "%s — the order probe said no fill, but the "
                                     "ACCOUNT holds %d at %s. You DO own it; "
                                     "managing it now." % (sym, _q, _fill or "?"))
                 except Exception:                       # noqa: BLE001
                     pass
+        # WATCHDOG/STOP RESTORE (12/6 audit H4+H10): a cancelled add
+        # left the position FILLED with a retired watchdog; a race-fill
+        # also needs its stop resized to the new total at the preserved
+        # level. A clean pull of an add only needs the watchdog back.
+        if held > 0:
+            with self._lock:
+                _pw = self._pos.get(key)
+                _need_stop = bool(_pw and _pw.get("state") == FILLED)
+                _snap = dict(_pw) if _pw else {}
+            if _need_stop and _race_filled:
+                try:
+                    self._arm_stop(key, _snap.get("side"),
+                                   _snap.get("strike"), _snap.get("expiry"),
+                                   held, float(_snap.get("fill") or 0))
+                except Exception:                       # noqa: BLE001
+                    pass
+            elif _need_stop:
+                with self._lock:
+                    _pw = self._pos.get(key)
+                    if _pw is not None:
+                        _pw["watching"] = False
+                        self._start_watchdog_locked(key, _pw)
         self._event(key, "pulled",
                     "%s — %s. The bid is off the book%s"
                     % (sym, why, "; you own nothing here." if not held
@@ -4237,6 +4534,30 @@ class Book:
         if gone:
             self._event("?|" + sym, "closed", "%s — %s" % (sym, why), qty=0)
         return gone
+
+    def force_drop_key(self, key, why="removed from the popup"):
+        """force_drop for ONE book key (H8, 12/6 audit).
+
+        The popup flatten now works per contract: a key whose contract a
+        fresh broker read proves flat can be dropped without touching
+        the symbol's other contracts — the symbol-wide force_drop could
+        not say that. Same no-questions semantics as force_drop; the
+        caller owns the proof. Returns True when an entry was dropped."""
+        with self._lock:
+            p = self._pos.get(key)
+            if p is None:
+                return False
+            sym = str(p.get("symbol") or "").upper()
+            p["closing"] = False
+            p["watching"] = False
+            p["watch_generation"] = 0
+            p["qty"] = 0
+            p["state"] = CLOSED
+            p["closed_at"] = time.time()
+            p["stop_order_id"] = None
+            self._archive.append(self._pos.pop(key))
+        self._event(key, "closed", "%s — %s" % (sym, why), qty=0)
+        return True
 
     def sweep(self, older_than=1800):
         """Move finished positions out of the working book so it doesn't grow

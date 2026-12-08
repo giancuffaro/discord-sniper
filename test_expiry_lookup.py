@@ -54,7 +54,35 @@ def check_in(name, needle, hay):
         FAILED.append(name)
 
 
-TODAY = dt.date.today().isoformat()
+# PINNED CALENDAR (12/6 audit): this file used date.today(), so it failed
+# every weekend (dateless candidates correctly exclude Sat/Sun while the
+# checks assumed today leads) — a guard test that is red 2 days a week
+# trains everyone to ignore it. Pin the incident week: Wednesday
+# 2026-09-16, Friday 2026-09-18. dateless_candidates/weekly_expiry take
+# `today`; bridge._dateless_expiry calls them through the module, so
+# wrapping the module functions pins the whole chain.
+PINNED = dt.date(2026, 9, 16)
+_orig_candidates = wo.dateless_candidates
+_orig_weekly = wo.weekly_expiry
+_orig_expiry_to_date = wo.expiry_to_date
+wo.dateless_candidates = lambda today=None: _orig_candidates(PINNED)
+wo.weekly_expiry = lambda today=None: _orig_weekly(PINNED)
+wo.expiry_to_date = lambda expiry, today=None: _orig_expiry_to_date(expiry, PINNED)
+
+
+class _PinnedDate(dt.date):
+    @classmethod
+    def today(cls):
+        return PINNED
+
+
+class _PinnedDateModule(object):
+    date = _PinnedDate
+    timedelta = dt.timedelta
+
+
+bridge._date_o = _PinnedDateModule()
+TODAY = PINNED.isoformat()
 FRIDAY = wo.weekly_expiry()
 CANDS = wo.dateless_candidates()
 
@@ -91,8 +119,7 @@ def order(sym="TSLA", strike=357.5, side="CALLS", limit=1.42):
 
 # --------------------------------------------------------------------------
 print("\ndateless_candidates — the QUESTION we ask the broker")
-check("today leads the candidate list",
-      CANDS[0] == TODAY or dt.date.today().weekday() >= 5, True)
+check("today leads the candidate list", CANDS[0] == TODAY, True)
 check("this week's Friday is in it", FRIDAY in CANDS, True)
 check("candidates are unique", len(CANDS) == len(set(CANDS)), True)
 check("candidates are in date order", CANDS == sorted(CANDS), True)
@@ -260,7 +287,7 @@ print("\n7. _verify_listed — a date the CALLER typed still has to be real")
 # Monday expirations. Mon/Wed exist on the nine Qualifying Securities only.
 # The next Monday that is not today — a real future date the broker will
 # not list for a stock outside the nine Qualifying Securities.
-_t = dt.date.today()
+_t = PINNED
 MON = (_t + dt.timedelta(days=((7 - _t.weekday()) % 7) or 7)).isoformat()
 
 

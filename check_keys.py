@@ -210,6 +210,39 @@ def main():
                 line("         ", "It's a SEPARATE key from your live one. "
                                   "Re-check the sandbox key with menu 9.")
 
+    # --- 6b. the voice ears (Deepgram) ---------------------------------------
+    # The key Gian worried was "one character short" had no checker at all:
+    # a bad key presented as "ears stopped", never as "key rejected". One
+    # read-only auth probe (status only — the key is never printed).
+    blank()
+    _dg = ((cfg.get("execution", {}) or {}).get("voice", {}) or {}).get(
+        "deepgram_key", "")
+    if not _dg:
+        line(HM, "No Deepgram key saved — voice rooms won't be heard. "
+                 "Paste it in the popup's Voice listener section.")
+    else:
+        try:
+            import urllib.request
+            _req = urllib.request.Request(
+                "https://api.deepgram.com/v1/projects", method="GET")
+            _req.add_header("Authorization", "Token " + _dg)
+            with urllib.request.urlopen(_req, timeout=10) as _r:
+                _code = _r.status
+            if _code == 200:
+                line(OK, "Deepgram key accepted — the ears can listen.")
+            else:
+                line(NO, "Deepgram answered HTTP %s — re-paste the key "
+                         "from Deepgram's console." % _code)
+        except Exception as e:                          # noqa: BLE001
+            _code = getattr(e, "code", None)
+            if _code in (401, 403):
+                line(NO, "Deepgram REJECTED the saved key (HTTP %s) — it "
+                         "may be mistyped or revoked. Re-paste it from "
+                         "Deepgram's console." % _code)
+            else:
+                line(HM, "Couldn't reach Deepgram to check the key (%s) — "
+                         "the key itself may be fine." % str(e)[:80])
+
     # --- 7. the brakes --------------------------------------------------------
     blank()
     g = cfg.get("guards", {}) or {}

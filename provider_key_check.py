@@ -1,6 +1,7 @@
 """Explicit, one-shot provider probes. No secrets or response bodies are logged."""
 import concurrent.futures
 import json
+import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,7 +12,8 @@ HERE = Path(__file__).resolve().parent
 
 def probe(provider, key, model_override=None):
     models = {'openai':'gpt-4.1-2025-04-14','anthropic':'claude-haiku-4-5-20251001',
-              'gemini':'gemini-3.1-flash-lite','perplexity':'sonar'}
+              'gemini':'gemini-3.1-flash-lite','perplexity':'sonar',
+              'muse':'muse-spark-1.3'}
     model = model_override or models[provider]
     result = {'provider':provider,'model':model,'checked_at':datetime.now(timezone.utc).isoformat()}
     if not key:
@@ -25,6 +27,11 @@ def probe(provider, key, model_override=None):
     elif provider == 'anthropic':
         url = 'https://api.anthropic.com/v1/messages'
         headers.update({'x-api-key':key,'anthropic-version':'2023-06-01'})
+        body = {'model':model,'max_tokens':16,'messages':[{'role':'user','content':prompt}]}
+    elif provider == 'muse':
+        # Meta Model API, Anthropic-compatible Messages shape, Bearer auth.
+        url = 'https://api.meta.ai/v1/messages'
+        headers.update({'Authorization':'Bearer '+key,'anthropic-version':'2023-06-01'})
         body = {'model':model,'max_tokens':16,'messages':[{'role':'user','content':prompt}]}
     else:
         url = {'openai':'https://api.openai.com/v1/chat/completions',
@@ -43,8 +50,8 @@ def probe(provider, key, model_override=None):
         if 200 <= code < 300:
             if provider=='gemini':
                 output=''.join(p.get('text','') for c in data.get('candidates',[]) for p in c.get('content',{}).get('parts',[]))
-            elif provider=='anthropic':
-                output=''.join(p.get('text','') for p in data.get('content',[]))
+            elif provider in ('anthropic','muse'):
+                output=''.join(p.get('text','') for p in data.get('content',[]) if isinstance(p,dict))
             else:
                 output=''.join(c.get('message',{}).get('content') or '' for c in data.get('choices',[]))
             state='working' if output.strip() else 'accepted_without_text'
@@ -69,7 +76,8 @@ def main():
     cfg=json.loads((HERE/'settings.json').read_text(encoding='utf-8'))
     keys=dict(cfg.get('ai_provider_keys') or {})
     keys['anthropic']=cfg.get('execution',{}).get('ai_reader',{}).get('api_key','')
-    providers=('openai','anthropic','gemini','perplexity')
+    keys['muse']=keys.get('muse') or os.environ.get('MODEL_API_KEY','')
+    providers=('muse','openai','anthropic','gemini','perplexity')
     with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
         results=list(pool.map(lambda p:probe(p,str(keys.get(p) or '').strip()),providers))
     out=HERE/'local-reader-measure'/'provider-key-check.json'

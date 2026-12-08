@@ -1,5 +1,11 @@
-discord.py>=2.3
+paho-mqtt
 requests>=2.31
+
+# The gateway trial reader (gateway_reader.py, 12/6) speaks Discord's
+# gateway websocket directly — minimal intents, read-only, dummy account.
+# It needs a websocket client; everything else in it is stdlib. The
+# bridge and extension do not use this package.
+websockets>=12
 
 # Windows does not ship the world's timezone database, so Python can't look up
 # "America/New_York" without this. Everything here runs on market time, so

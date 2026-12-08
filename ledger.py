@@ -60,8 +60,21 @@ def _ensure():
         try:
             import build_ledger
             build_ledger.refresh()
-        except Exception:                               # noqa: BLE001
-            pass
+        except Exception as exc:                        # noqa: BLE001
+            # NEVER SILENT (9/15 audit): a swallowed rebuild failure left
+            # master_alerts.csv stale with zero error anywhere, and the daily
+            # brief read the hole as "nothing broke". The rebuild stays
+            # best-effort — analysis must not crash on it — but the failure
+            # now leaves a dated line where a human will find it.
+            try:
+                import datetime as _dt
+                with open(os.path.join(HERE, "ledger_rebuild_errors.log"),
+                          "a", encoding="utf-8") as fh:
+                    fh.write("%s rebuild failed: %s: %s\n" % (
+                        _dt.datetime.now().isoformat(timespec="seconds"),
+                        type(exc).__name__, str(exc)[:300]))
+            except OSError:
+                pass
 
 
 def _to_row(c):
@@ -179,8 +192,17 @@ def alerts(date=None, since=None, until=None, outcome=None, declined_only=False,
         try:
             import build_alerts
             build_alerts.refresh()
-        except Exception:                               # noqa: BLE001
-            pass
+        except Exception as exc:                        # noqa: BLE001
+            # Same rule as _ensure: best-effort rebuild, never silent.
+            try:
+                import datetime as _dt
+                with open(os.path.join(HERE, "ledger_rebuild_errors.log"),
+                          "a", encoding="utf-8") as fh:
+                    fh.write("%s alerts rebuild failed: %s: %s\n" % (
+                        _dt.datetime.now().isoformat(timespec="seconds"),
+                        type(exc).__name__, str(exc)[:300]))
+            except OSError:
+                pass
     if not os.path.exists(ALERTS):
         return
     room_l = room.lower() if room else None

@@ -19,6 +19,7 @@ import datetime as dt
 import math
 import os
 import re
+import threading
 import time
 import uuid
 
@@ -39,7 +40,6 @@ LIVE_ENDPOINT = "api.webull.com"
 # in July 2026. The exact host isn't in the public docs yet; this is the
 # documented sandbox base and is OVERRIDABLE from settings
 # (execution.webull.paper_endpoint) the moment his account names the real one.
-PAPER_ENDPOINT = "api.sandbox.webull.com"
 
 # NYSE closures. Only used to sanity-check an expiry the room gave us.
 # 9/9: ONE source — market_hours.py owns the holiday table (update it there
@@ -101,6 +101,9 @@ class Ambiguous(Exception):
     same way it caught a genuine rejection and fell straight through to a
     second plain BUY). The caller must check the account for a live order
     before ever sending a second one."""
+    def __init__(self, msg, client_order_id=None):
+        super().__init__(msg)
+        self.client_order_id = client_order_id
 
 
 # --- turning the room's shorthand into a real contract -----------------------
@@ -325,6 +328,32 @@ def occ_symbol(symbol, expiration, option_type, strike):
     """
     from occ import build as _build
     return _build(symbol, expiration, option_type, strike)
+
+
+def _option_type(side):
+    """CALL/PUT from any room spelling — REFUSES unreadable sides (12/6 audit
+    M1). The old `"CALL" if startswith("C") else "PUT"` default turned every
+    unreadable side into a PUT; occ.side_letter already knows every real
+    spelling and raises on the rest, so route through it and translate the
+    raise into this module's Refused."""
+    try:
+        from occ import side_letter as _sl
+        return "CALL" if _sl(side) == "C" else "PUT"
+    except Exception as _e:                               # noqa: BLE001
+        raise Refused("couldn't tell if that call was for calls or puts "
+                      "(side %r) — nothing was sent rather than guess the "
+                      "opposite contract." % (side,)) from _e
+
+
+def _norm_expiry_iso(expiry):
+    """Best-effort ISO expiry for comparisons; '' when unreadable. Uses the
+    same calendar as order building, but never raises: a comparison helper
+    must not become a new refusal path."""
+    try:
+        return expiry_to_date(expiry)
+    except Exception:                                     # noqa: BLE001
+        t = str(expiry or "")[:10]
+        return t if re.match(r"^\d{4}-\d{2}-\d{2}$", t) else ""
 
 
 def stop_below(reference, pct, symbol=None):
@@ -832,11 +861,87 @@ class WebullOptions:
         self._fns = found
         return found
 
+    # -- SDK winner-cache persistence (12/6 latency S9) -----------------------
+    # The method/shape that answered is learned by hunts that cost real HTTP
+    # calls on every restart. Persist the winners beside settings.json and
+    # reload them lazily, so a cold start's first quote/order-status is one
+    # call, not a hunt. Winners are names/indices only — no account data.
+    def _winners_path(self):
+        try:
+            here = os.path.dirname(os.path.abspath(__file__))
+            return os.path.join(here, "sdk_winners.json")
+        except Exception:                                 # noqa: BLE001
+            return None
+
+    def _load_winners(self):
+        if getattr(self, "_winners_loaded", False):
+            return
+        self._winners_loaded = True
+        try:
+            import json as _json
+            path = self._winners_path()
+            if not path or not os.path.exists(path):
+                return
+            with open(path, encoding="utf-8") as _f:
+                data = _json.load(_f)
+            if isinstance(data, dict):
+                if data.get("single_win"):
+                    self._single_win = tuple(data["single_win"])
+                if data.get("batch_fn"):
+                    self._batch_fn = data["batch_fn"]
+                if data.get("batch_shape") is not None:
+                    _bs = data["batch_shape"]
+                    self._batch_shape = (tuple(_bs[0]), dict(_bs[1])) \
+                        if isinstance(_bs, list) and len(_bs) == 2 else None
+                if isinstance(data.get("tc_win"), dict):
+                    cache = self.__dict__.setdefault("_tc_win", {})
+                    for _k, _v in data["tc_win"].items():
+                        try:
+                            cache[eval(_k)] = tuple(_v)  # local file, own format
+                        except Exception:                 # noqa: BLE001
+                            continue
+        except Exception:                                 # noqa: BLE001
+            pass
+
+    def _save_winners(self):
+        try:
+            import json as _json
+            path = self._winners_path()
+            if not path:
+                return
+            data = {"single_win": list(self._single_win)
+                    if getattr(self, "_single_win", None) else None,
+                    "batch_fn": getattr(self, "_batch_fn", None),
+                    "batch_shape": None,
+                    "tc_win": {repr(k): list(v) for k, v in
+                               (getattr(self, "_tc_win", {}) or {}).items()}}
+            _bs = getattr(self, "_batch_shape", None)
+            if _bs is not None:
+                try:
+                    data["batch_shape"] = [list(_bs[0]), dict(_bs[1])]
+                except Exception:                         # noqa: BLE001
+                    pass
+            _tmp = path + ".tmp"
+            with open(_tmp, "w", encoding="utf-8") as _f:
+                _json.dump(data, _f)
+            os.replace(_tmp, path)
+        except Exception:                                 # noqa: BLE001
+            pass
+
     def _pace(self):
         """Webull rate-limits bursts — the 8/9 log is wall-to-wall 429
         TOO_MANY_REQUESTS from ten stops placed in one second. A breath of
         spacing between calls on the same connection keeps every one of them
-        under the limit. Never retries anything — it only spaces."""
+        under the limit. Never retries anything — it only spaces.
+
+        Locked (12/6 audit M8): bridge handlers, the quote bus and watchdog
+        threads share one client; without the lock two threads could read
+        the same _last_call, both sleep the same wait, and fire together —
+        the spacer existed on paper and burst anyway."""
+        with self.__dict__.setdefault("_pace_lock", threading.Lock()):
+            self._pace_inner()
+
+    def _pace_inner(self):
         now = time.time()
         # 0.20 = Webull's documented 300 requests / 60 seconds = 5 per second.
         # The old 0.15 was 6.67/sec — OVER the published limit, which is where
@@ -848,6 +953,7 @@ class WebullOptions:
         self._last_call = time.time()
 
     def ask_bid(self, occ):
+        self._load_winners()
         self._pace()
         # Borrow quotes from the live client when this one can't get them (the
         # sandbox has no OPRA entitlement). Read-only — it never places an order
@@ -889,6 +995,13 @@ class WebullOptions:
                     continue
                 except Exception as e:                  # noqa: BLE001
                     errors.append("%s: %s" % (name, str(e)[:100]))
+                    if "429" in str(e) or "TOO_MANY" in str(e):
+                        # THROTTLED = NO HUNT (12/6): walking the remaining
+                        # shapes/methods fires more requests into the very
+                        # throttle that just refused us. Same rule the
+                        # winner cache and ask_bid_many already follow.
+                        _dead = True
+                        break
                     if (_win and name == _wname and (args, kw) == shapes[0]
                             and ("INVALID_SYMBOL" in str(e)
                                  or "Invalid Symbol" in str(e))):
@@ -900,6 +1013,10 @@ class WebullOptions:
                     raise Refused("Webull returned 403 for market data. That's the "
                                   "$4.99/mo OPRA options-data subscription — it has "
                                   "to be active on the API, separately from the app.")
+                if code == 429:
+                    errors.append("%s: HTTP 429" % name)
+                    _dead = True    # throttled: don't hunt on top of it
+                    break
                 if code != 200:
                     errors.append("%s: HTTP %s" % (name, code))
                     continue
@@ -917,6 +1034,7 @@ class WebullOptions:
                              ((), {"symbols": [occ]}),
                              ((), {"symbols": [occ], "category": "US_OPTION"})]
                     self._single_win = (name, _base.index((args, kw)))
+                    self._save_winners()
                 except Exception:                       # noqa: BLE001
                     pass
                 return out
@@ -953,11 +1071,14 @@ class WebullOptions:
         working shape is remembered after the first success — the shape hunt
         does not re-run on every sweep.
         """
+        self._load_winners()
         occs = [str(o) for o in (occs or []) if o]
         if not occs:
             return {}
         if self.quote_client is not None and self.quote_client is not self:
             return self.quote_client.ask_bid_many(occs)
+        if time.time() < getattr(self, "_snap_backoff_until", 0.0):
+            raise Refused("429 Webull snapshot backoff — sweep deferred")
 
         # Webull's option snapshot list takes MAX 20 symbols per call
         # (developer.webull.com reference/option-snapshot, checked 9/2).
@@ -1038,9 +1159,22 @@ class WebullOptions:
                     continue
                 body = res.json() if hasattr(res, "json") else res
                 parsed = self._parse_batch(body, occs)
+                if not parsed and (isinstance(body, list)
+                                   or shape == remembered):
+                    # EMPTY-200 = THROTTLE (12/6 audit M8): the snapshot door
+                    # answered with a well-formed empty row list — that is
+                    # Webull shedding load, not a wrong shape. Hunting the
+                    # other shapes (and then the per-contract fallback) fires
+                    # up to 8+20 more calls into the same shed. Stop, back
+                    # off, and let the bus keep last-known quotes.
+                    self._snap_backoff_until = time.time() + 5.0
+                    raise Refused("429 Webull snapshot door returned an "
+                                  "empty 200 — treating as throttle; "
+                                  "sweep deferred")
                 if parsed:
                     self._batch_shape = shape
                     self._batch_fn = _name
+                    self._save_winners()
                     if tries and time.time() - getattr(self, "_hunt_said", 0) > 60:
                         # HUNT TELL (9/2): every failed try here is a real
                         # HTTP call and a budget token. Say what was wasted.
@@ -1074,6 +1208,11 @@ class WebullOptions:
         second the old 150ms spacer was quietly producing. That overshoot is
         where the 8/9 wall of 429s came from.
         """
+        if getattr(self, "_bus_prepaid", 0) > 0:
+            # The quote bus already spent this chunk's token (12/6 M8):
+            # one token per snapshot call, counted once.
+            self._bus_prepaid -= 1
+            return True
         b = getattr(self, "budget", None)
         if b is not None:
             # F16 (9/11 audit): the return value used to be thrown away, so
@@ -1081,11 +1220,8 @@ class WebullOptions:
             # call anyway — the whole point of a budget, ignored. False
             # here means "no token, don't call"; callers must check it.
             return b.take(1, priority=False, timeout=5.0) is not False
-        now = time.time()
-        wait = 0.20 - (now - getattr(self, "_last_call", 0.0))
-        if wait > 0:
-            time.sleep(wait)
-        self._last_call = time.time()
+        with self.__dict__.setdefault("_pace_lock", threading.Lock()):
+            self._pace_inner()
         return True
 
     def _parse_batch(self, body, occs):
@@ -1565,13 +1701,27 @@ class WebullOptions:
         return out
 
     def afford_check(self, limit, qty):
-        """Raises if the order costs more than the account has."""
+        """Raises if the order costs more than the account has.
+
+        On success the cached buying power is decremented by the accepted
+        cost (12/6 audit L2): the cache lives ~30s, and without the
+        decrement a burst of entries each saw the SAME pre-burst balance
+        and all passed against money the first ones had already spent."""
         have = self.buying_power()
         if have is None:
             return float(limit) * 100 * int(qty)
         cost, ok, msg = affordability(limit, qty, have, self.cash_buffer)
         if not ok:
             raise Refused(msg)
+        try:
+            # _balance_for caches under "_bal"/"_fbal" (+ "_at"/"_ttl").
+            for _k in ("_bal", "_fbal"):
+                _v = self.__dict__.get(_k)
+                if _v is not None:
+                    self.__dict__[_k] = float(_v) - float(cost)
+                    break
+        except Exception:                                 # noqa: BLE001
+            pass
         return cost
 
     # -- orders ---------------------------------------------------------------
@@ -1630,8 +1780,12 @@ class WebullOptions:
         # feed), assumed fills, zero API calls, zero rejection noise.
         if getattr(self, "paper", False):
             import uuid as _uuid
-            return {"order_id": "SIM-" + _uuid.uuid4().hex[:12],
-                    "client_order_id": combo_id, "simulated": True}
+            _sid = "SIM-" + _uuid.uuid4().hex[:12]
+            for _o in (orders or []):
+                if isinstance(_o, dict):
+                    _o["client_order_id"] = _sid
+            return {"order_id": _sid,
+                    "client_order_id": _sid, "simulated": True}
         holder = getattr(self.trade, "order_v3", None) \
             or getattr(self.trade, "order", None)
         fn = getattr(holder, "place_order", None) if holder else None
@@ -1683,14 +1837,34 @@ class WebullOptions:
         # PAPER IS LOCAL (8/28) — see _send_combo. No sandbox, no 417s.
         if getattr(self, "paper", False):
             import uuid as _uuid
-            return {"order_id": "SIM-" + _uuid.uuid4().hex[:12],
-                    "simulated": True}
-        res = self.trade.order_v3.place_order(self.account_id, orders)
+            _sid = "SIM-" + _uuid.uuid4().hex[:12]
+            for _o in (orders or []):
+                if isinstance(_o, dict):
+                    _o["client_order_id"] = _sid
+            return {"order_id": _sid,
+                    "client_order_id": _sid, "simulated": True}
+        _coid = ((orders[0] or {}).get("client_order_id")
+                 if orders else None)
+        try:
+            res = self.trade.order_v3.place_order(self.account_id, orders)
+        except Exception as _e:                           # noqa: BLE001
+            # AMBIGUOUS, not a refusal (12/6 audit H6): a timeout/dropped
+            # connection after the request left can mean the broker ACCEPTED
+            # the order. The plain path used to let this escape as a generic
+            # failure and the caller booked a refusal — a live order nobody
+            # watched. Carry the client_order_id so the book tracks it.
+            raise Ambiguous("order submission outcome unknown (%s) — the "
+                            "broker may have accepted it" % str(_e)[:160],
+                            client_order_id=_coid) from _e
         try:
             body = res.json()
         except Exception:                               # noqa: BLE001
             body = {}
         code = getattr(res, "status_code", "?")
+        if not isinstance(code, int) or code >= 500 or code == 408:
+            raise Ambiguous("order submission returned HTTP %s — outcome "
+                            "unknown, the broker may have accepted it" % code,
+                            client_order_id=_coid)
         if code != 200:
             blob = str(body)
             # Webull's account-eligibility rejections read like machine codes.
@@ -1733,6 +1907,7 @@ class WebullOptions:
         # the born-with stop sold a real position at 1.87 that the book
         # never knew it held. Consume it HERE: skip any SDK method whose
         # name contains one of these words (open/history/list/batch).
+        self._load_winners()
         avoid = [str(a).lower() for a in (kw.pop("_avoid", None) or [])]
         errors = []
         holders = []
@@ -1787,13 +1962,19 @@ class WebullOptions:
                     continue
                 except Exception as e:                  # noqa: BLE001
                     errors.append("%s.%s: %s" % (hname, m, str(e)[:80]))
+                    if "429" in str(e) or "TOO_MANY" in str(e):
+                        return None, " | ".join(errors)  # throttled: stop
                     continue
+                if getattr(res, "status_code", 200) == 429:
+                    errors.append("%s.%s: HTTP 429" % (hname, m))
+                    return None, " | ".join(errors)      # throttled: stop
                 if getattr(res, "status_code", 200) != 200:
                     errors.append("%s.%s: HTTP %s"
                                   % (hname, m, getattr(res, "status_code", "?")))
                     continue
                 body = res.json() if hasattr(res, "json") else res
                 cache[ck] = (hname, m)
+                self._save_winners()
                 return body, "%s.%s" % (hname, m)
         return None, " | ".join(errors[:3])
 
@@ -2125,8 +2306,8 @@ class WebullOptions:
                 plr = it.get("unrealized_profit_loss_rate")
                 rows.append({
                     "symbol": sym,
-                    "side": (("CALLS" if otype.startswith("C") else "PUTS")
-                             if is_opt else None),
+                    "side": ("CALLS" if otype.startswith("C") else
+                             "PUTS" if otype.startswith("P") else None),
                     "strike": float(strike) if strike else None,
                     "expiry": expiry, "qty": qty, "fill": fill, "last": last,
                     "pl": float(pl) if pl not in (None, "") else None,
@@ -2231,7 +2412,6 @@ class WebullOptions:
 
     def place_stop(self, symbol, side, strike, expiry, qty, fill_price,
                     stop_price=None):
-        self._pace()
         """The resting stop, sent right after an entry fills — or replaced at
         a new price by the ratchet as a winning trade climbs.
 
@@ -2245,7 +2425,7 @@ class WebullOptions:
         resting stop is a reason to warn you, not a reason to be in a position
         with nothing watching it at all.
         """
-        option_type = "CALL" if str(side).upper().startswith("C") else "PUT"
+        option_type = _option_type(side)
         expiration = expiry_to_date(expiry)
         if stop_price is not None:
             stop = max(0.01, round(float(stop_price), 2))
@@ -2303,6 +2483,7 @@ class WebullOptions:
         limit = max(0.01, round(stop * 0.90, 2))
         _orders = self._order(symbol, expiration, option_type, strike,
                                       "SELL", qty, limit, stop=stop)
+        self._pace()
         body = self._send(_orders, what)
         # Cancel looks an order up by the CLIENT id we generated —
         # the SDK puts whatever it is handed into client_order_id.
@@ -2338,7 +2519,7 @@ class WebullOptions:
         _dead = getattr(self, "_replace_no", None)
         if _dead:
             raise Refused("replace skipped — %s" % _dead)
-        option_type = "CALL" if str(side).upper().startswith("C") else "PUT"
+        option_type = _option_type(side)
         expiration = expiry_to_date(expiry)
         stop = max(0.01, float(tick_round(float(stop_price), symbol)))
         limit = max(0.01, round(stop * 0.90, 2))
@@ -2361,7 +2542,51 @@ class WebullOptions:
             if "PARAM_ERR" in blob or "invalid order_id" in blob.lower():
                 self._replace_no = "Webull wants legs[].id (%s)" % blob[:60]
             raise Refused("replace refused: %s" % blob[:120])
+        # VERIFY, don't infer (12/6 audit M20): "no error+code in the blob"
+        # is not proof the stop moved. Read the order back and compare the
+        # resting stop price; a mismatch raises Refused so the caller falls
+        # back to cancel+place and keeps its soft stop until a real resting
+        # stop is confirmed. An unreadable detail (throttle/unknown) also
+        # refuses — unverified is not verified.
+        _row = self._order_detail_row(old_oid)
+        _resting = None
+        if isinstance(_row, dict):
+            _resting = _find(_row, "stop_price", "stopPrice", "trigger_price",
+                             "triggerPrice")
+            if _resting is None:
+                _legs = _row.get("legs") or []
+                for _lg in (_legs if isinstance(_legs, list) else []):
+                    if isinstance(_lg, dict):
+                        _resting = _find(_lg, "stop_price", "stopPrice",
+                                         "trigger_price", "triggerPrice")
+                        if _resting is not None:
+                            break
+        try:
+            _resting_f = float(_resting) if _resting is not None else None
+        except (TypeError, ValueError):
+            _resting_f = None
+        if _resting_f is None or abs(_resting_f - stop) > 0.011:
+            raise Refused("replace unverified — resting stop reads %s, "
+                          "wanted %.2f; falling back to cancel+place"
+                          % (_resting, stop))
         return str(old_oid), stop
+
+    def _order_detail_row(self, order_id):
+        """The broker's own row for one order, or None. One _try_calls with
+        the same _avoid discipline as order_status (never the list doors)."""
+        if not order_id:
+            return None
+        body, _why = self._try_calls(
+            ["order_v3", "order"], ["detail", "query", "get_order"],
+            self.account_id, order_id,
+            _avoid=["open", "history", "list", "batch"])
+        if body is None and not ("429" in str(_why) or "TOO_MANY" in str(_why)):
+            body, _why = self._try_calls(
+                ["order_v3", "order"], ["detail", "query", "get_order"],
+                order_id, _avoid=["open", "history", "list", "batch"])
+        if body is None:
+            return None
+        return body[0] if isinstance(body, list) and body else body
 
     def buy(self, symbol, side, strike, expiry, qty, their_price=None,
             price_mode=None, bracket_stop_pct=None):
@@ -2379,7 +2604,7 @@ class WebullOptions:
         stop fills the group is done (no orphan orders to 417 a later sell).
         If the broker/SDK won't take the group, this falls back to the plain
         single order and the book arms the stop after the fill, as before."""
-        option_type = "CALL" if str(side).upper().startswith("C") else "PUT"
+        option_type = _option_type(side)
         expiration = expiry_to_date(expiry)
         occ = occ_symbol(symbol, expiration, option_type, strike)
         ask = bid = None
@@ -2618,7 +2843,21 @@ class WebullOptions:
         if _orders is None:
             _orders = self._order(symbol, expiration, option_type, strike,
                                           "BUY", qty, limit)
-            body = self._send(_orders, what)
+            try:
+                body = self._send(_orders, what)
+            except Ambiguous as _amb:
+                # Same honesty as the combo path (12/6 audit H6): the plain
+                # buy may be live at the broker. Book it as WORKING under
+                # its client_order_id and let the fill watcher settle it —
+                # never book a refusal over a possibly-live order.
+                body = {}
+                submission_uncertain = True
+                print("[webull] SUBMISSION-UNKNOWN %s — tracking original "
+                      "order %s; no replacement buy sent. Broker "
+                      "confirmation is pending."
+                      % (symbol, _amb.client_order_id
+                         or (_orders[0] or {}).get("client_order_id")),
+                      flush=True)
         # Cancel looks an order up by the CLIENT id we generated —
         # the SDK puts whatever it is handed into client_order_id.
         # Returning Webull's own order_id here meant every cancel
@@ -2698,17 +2937,28 @@ class WebullOptions:
         clears at the market. A sell LIMIT below the market fills at the bid,
         not at the limit, so a low number means "get me out", not "sell for a
         penny"."""
-        option_type = "CALL" if str(side).upper().startswith("C") else "PUT"
+        option_type = _option_type(side)
         expiration = expiry_to_date(expiry)
         occ = occ_symbol(symbol, expiration, option_type, strike)
         # Never sell more than the account actually holds of THIS contract — a
         # book/broker drift (or a "trim half" of one contract) otherwise trips
         # Webull's "order in excess of current holding" reject and the exit
         # fails. Clamp to the real holding.
+        _clamp_note = ""
         try:
             want = int(qty)
             side_word = "CALLS" if option_type == "CALL" else "PUTS"
-            for p in (self.positions() or []):
+            _want_x = _norm_expiry_iso(expiry)
+            _rows = self.positions() or []
+            if not getattr(self, "last_read_ok", False):
+                # A failed read is not "you hold nothing" (12/6 audit M9):
+                # clamping off an empty-but-failed read would either skip
+                # the clamp silently or clamp to a phantom. Sell the
+                # requested qty (the broker refuses excess loudly) and say
+                # the clamp was skipped, in the ticket.
+                _clamp_note = " (holding clamp skipped: broker read failed)"
+                _rows = []
+            for p in _rows:
                 if str(p.get("symbol") or "").upper() != str(symbol).upper():
                     continue
                 if p.get("side") and p.get("side") != side_word:
@@ -2719,12 +2969,18 @@ class WebullOptions:
                         continue
                 except (TypeError, ValueError):
                     pass
+                # Expiry must match too (M9): same symbol/strike/side on a
+                # DIFFERENT expiry is a different contract — clamping to
+                # its qty could shrink (or spare) the wrong exit.
+                _px = _norm_expiry_iso(p.get("expiry"))
+                if _want_x and _px and _px != _want_x:
+                    continue
                 held = int(p.get("qty") or 0)
                 if held > 0 and want > held:
                     qty = held           # sell exactly what you hold, no more
                 break
         except Exception:                                   # noqa: BLE001
-            pass
+            _clamp_note = " (holding clamp skipped: read error)"
         ask = bid = None
         try:
             ask, bid, _ = self.ask_bid(occ)
@@ -2763,8 +3019,9 @@ class WebullOptions:
         # the log is now the number on the wire (it used to be re-rounded to
         # the nearest nickel inside _order, symbol unknown).
         limit = max(0.01, float(tick_floor(limit, symbol)))
-        what = "SELL %d %s %g%s %s @ %.2f" % (qty, symbol, float(strike),
-                                              option_type[0], expiration, limit)
+        what = "SELL %d %s %g%s %s @ %.2f%s" % (qty, symbol, float(strike),
+                                              option_type[0], expiration, limit,
+                                              _clamp_note)
         _orders = self._order(symbol, expiration, option_type, strike,
                                       "SELL", qty, limit)
         body = self._send(_orders, what)

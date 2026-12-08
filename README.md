@@ -32,7 +32,40 @@ you were never going to use. It's still in the git history if that ever changes.
 > Note on the thing people find on YouTube: a "selfbot" that logs in with your
 > own account token. It works and it's a straight ToS violation — accounts get
 > banned for it, usually right when it's been running long enough to matter.
-> It isn't here and it won't be.
+> It isn't here and it won't be — on your account. The one exception is the
+> gateway trial below, which runs on a throwaway dummy account precisely so
+> the ban risk lands on an account nobody cares about.
+
+---
+
+## The gateway trial (Dec 6) — a dummy account, live, for one week
+
+The extension reads messages after Discord paints them into a browser tab.
+Discord's gateway websocket delivers the same messages a beat earlier, before
+any painting. Whether that beat is worth real money is an empirical question,
+so for about a week a second reader — `gateway_reader.py` — hears the same
+rooms over the gateway and posts each message to the bridge.
+
+**Dummy account only.** Automating a user account violates Discord's Terms of
+Service and accounts get banned for it. The trial runs on a throwaway account
+that absorbs that risk; it never runs on the main account, and the reader
+refuses to start without a token supplied for the dummy.
+
+Both paths run at once, and the bridge arbitrates: every message carries
+Discord's message id, both paths record their ids in one registry, and the
+first arrival trades while the second is dropped as a duplicate. Double-firing
+is therefore structurally impossible, and failover needs no switch — if the
+gateway dies, the extension's posts simply start winning again (the bridge
+logs `GATEWAY SILENT` when it notices). Gateway orders pass the identical
+gauntlet as extension orders — same parser, same gates, same book — and are
+tagged `source=gateway` on the position, the FILLED log line, and telemetry.
+
+The kill switch is one line: `"gateway_reader": {"enabled": false}` in
+settings.json (the default). Flip it to `true` to start the trial; flip it
+back and gateway trades stop instantly, no restart, extension unaffected.
+`gateway_trial/TRIAL-PLAN.md` has the setup steps, what to watch during the
+week, and the end-of-week decision criteria; `gateway_trial/compare_paths.py`
+turns the bridge's per-message arrival record into the verdict.
 
 ---
 

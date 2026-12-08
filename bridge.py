@@ -90,6 +90,61 @@ _BOOT_NOISE = (
 )
 
 
+# S12 (12/6 latency audit): append handles kept open, line-buffered.
+# note() and _log_reader_usage() used to open+close their file on every
+# call — ~0.04ms/line here, more under Windows AV scanning each open.
+# Same lines, same order; rotation happens at boot (the .bat roll)
+# before these handles exist. A failed write drops the handle and the
+# next call reopens — logging must never touch the trading path.
+_APPEND_FH = {}
+_APPEND_LOCK = threading.Lock()
+
+
+def _append_line(path, line):
+    with _APPEND_LOCK:
+        fh = _APPEND_FH.get(path)
+        try:
+            if fh is None:
+                fh = open(path, "a", encoding="utf-8", buffering=1)
+                _APPEND_FH[path] = fh
+            fh.write(line)
+            return
+        except OSError:
+            _APPEND_FH.pop(path, None)
+            try:
+                if fh is not None:
+                    fh.close()
+            except Exception:                           # noqa: BLE001
+                pass
+        # One plain retry on a fresh handle; still best-effort.
+        try:
+            with open(path, "a", encoding="utf-8") as fh2:
+                fh2.write(line)
+        except OSError:
+            pass
+
+
+def _log_reader_usage(read, lane, ok):
+    """One JSONL line per AI read: provider, model, tokens, estimated $.
+
+    Sep-28 ask ("AI reader cost unknown"): the live lane used to throw
+    _usage away, so monthly spend was unanswerable from any log. Append-only
+    and best-effort — a logging failure must never touch the read path."""
+    try:
+        if not isinstance(read, dict) or not read.get("_provider"):
+            return
+        usage = read.get("_usage_norm") or {}
+        row = {"ts": time.time(), "lane": lane, "ok": bool(ok),
+               "provider": read.get("_provider"), "model": read.get("_model"),
+               "input_tokens": usage.get("input_tokens"),
+               "output_tokens": usage.get("output_tokens"),
+               "cost_usd": read.get("_cost_usd")}
+        _append_line(os.path.join(HERE, "reader_usage.jsonl"),
+                     json.dumps(row) + "\n")
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
 def note(line):
     stamp = datetime.now(ET).strftime("%H:%M:%S")
     try:
@@ -111,11 +166,8 @@ def note(line):
             return
     except Exception:                                   # noqa: BLE001
         pass
-    try:
-        with open(LOG, "a", encoding="utf-8") as f:
-            f.write("%s\t%s\n" % (datetime.now(ET).isoformat(timespec="seconds"), line))
-    except OSError:
-        pass
+    _append_line(LOG, "%s\t%s\n"
+                 % (datetime.now(ET).isoformat(timespec="seconds"), line))
 
 
 def open_discord_source_in_chrome(guild_id, channel_id, message_id):
@@ -241,15 +293,6 @@ def fee_per(kind):
     return float(s.get("fee_per_contract", 0.65))      # ~ options exchange/OCC
 
 
-def entry_offset(kind):
-    """His nickel-under idea: bid this much BELOW their price. In dollars —
-    0.05 on an option is his '5 bucks lower' (x100). Off = 0."""
-    s = _sim()
-    if kind == "future":
-        return float(s.get("entry_offset_points", 0.0))
-    return float(s.get("entry_offset_dollars", 0.0))
-
-
 def ladder_cfg():
     """His trim ladder from settings. Default is his stated plan: +10% same
     stop, +20% breakeven, +30% lock +10%, keep 2 runners."""
@@ -295,13 +338,14 @@ def paper_on():
 
 
 def futures_on():
-    """THE switch. execution.futures_enabled in settings.json, off by
-    default. Until it's true, a live futures order is refused at the door —
-    everything else (parser, book, dry run) already works, which is the whole
-    point: flipping this is the only thing left to do."""
-    # The switch is retired — "i dont want extra switches,, everything
-    # should be either testing or live." Futures follow their room's toggle
-    # like everything else; his CME data is confirmed live.
+    """Always True — the old execution.futures_enabled switch is retired
+    ("i dont want extra switches,, everything should be either testing
+    or live"). Futures follow their room's LIVE/TESTING toggle like
+    everything else; his CME data is confirmed live. The real gate on
+    a Webull futures OPEN is the per-symbol protection proof in
+    webull_futures.protection_proof_state, not this function. Kept as
+    the one named door the futures branch asks, so a future kill
+    switch has exactly one place to live."""
     return True
 
 
@@ -737,6 +781,25 @@ def apply_strategy_numbers():
             _PULLBACK.timeout = float(pb.get("timeout_seconds", _PULLBACK.timeout))
     except Exception:                                   # noqa: BLE001
         pass
+    try:
+        # M13 (12/6 audit): the born-stop % lives in three places that must
+        # agree — CFG (read fresh per entry), BOOK.stop_pct (the rebase
+        # pricing in _arm_stop), and each executor's stop_pct (place_stop's
+        # default). This function used to sync only the ratchet tiers and
+        # the pullback timeout, so a popup stop change priced born stops
+        # at the new % and _arm_stop's rebase then silently replaced them
+        # at the old one until restart. One write path, all three copies.
+        # globals().get: at boot this runs before _sync_stop_pct is
+        # defined; connect_broker re-syncs onto the fresh clients then.
+        if st.get("enabled") and st.get("stop_loss_pct"):
+            _pct = float(st["stop_loss_pct"])
+            if BOOK is not None:
+                BOOK.stop_pct = _pct
+            _sync = globals().get("_sync_stop_pct")
+            if _sync is not None:
+                _sync(_pct)
+    except Exception:                                   # noqa: BLE001
+        pass
 
 
 def needs_you():
@@ -886,8 +949,10 @@ def build_book():
 
     It is built in every mode, including dry run, because the question it
     answers — did that entry actually fill? — is exactly the question a dry run
-    exists to answer. In dry run it is `simulated`, which means it can read
-    quotes but is not allowed to send anything.
+    exists to answer. The book's `simulated` flag governs only positions
+    with no broker behind them (pure dry run, no keys): a live position
+    trades the real account and a paper position trades Webull's
+    sandbox, per position, via Book._sim — neither is modelled in-house.
     """
     global BOOK, GREEKS
     # G's standing rule (Aug 2026): entries fill at the ASK for SPEED, not the
@@ -908,6 +973,29 @@ def build_book():
     if BOOK is not None and BOOK.open_count():
         note("keeping the position book — %d still open, so the stop on it "
              "stays where it is" % BOOK.open_count())
+        # M21 (12/6 audit): keeping the BOOK must not keep the dead
+        # client's plumbing. connect_broker built NEW clients before
+        # calling here; the kept book, quote bus and alert tape still
+        # held the OLD client's bound ask_bid_many and the new clients
+        # never got the shared Budget attached — after a key rotation
+        # the bus silently died on the old credentials. The book-keeping
+        # decision and the plumbing decision are independent: rewire.
+        try:
+            BOOK.wb = WB
+            _qb = getattr(BOOK, "quotes", None)
+            if _qb is not None and WB is not None:
+                _qb._fetch_many = WB.ask_bid_many
+                for _cli in (WB, WB_LIVE, WB_PAPER):
+                    if _cli is not None:
+                        _cli.budget = _qb.budget
+                        _stream = getattr(BOOK, "stream", None)
+                        if _stream is not None:
+                            _cli.stream = _stream
+            _tape = getattr(BOOK, "alert_tape", None)
+            if _tape is not None and WB is not None:
+                _tape._fetch_many = WB.ask_bid_many
+        except Exception:                               # noqa: BLE001
+            pass
         return
     w = EXEC.get("webull", {}) or {}
     # The test account is now UNLIMITED, on purpose. Nothing gets refused for
@@ -955,6 +1043,7 @@ def build_book():
             STREAM = StockStream(_wcfg.get("app_key", ""), _wcfg.get("app_secret", ""),
                                  log=print)
             STREAM.start()
+            BOOK.stream = STREAM   # M21: reconnect rewire reads it here
             for _cli in (WB, WB_LIVE, WB_PAPER):
                 if _cli is not None:
                     _cli.stream = STREAM
@@ -1612,6 +1701,45 @@ def load_state():
         pass
 
 
+# S6 (12/6 latency audit): parsed day files cached by (mtime, size).
+# save_day re-read and re-parsed EVERY day file on every event to
+# rebuild journal.csv — 44ms at 90 days, growing all year. Only today's
+# file changes between events; the rest are served from this cache.
+# Byte-identical output from identical inputs.
+_JOURNAL_DAY_CACHE = {}
+
+
+def _journal_all_rows():
+    """[(date, row), ...] across every days/*.json, oldest first."""
+    rows = []
+    fresh = {}
+    for fn in sorted(os.listdir(DAYS)):
+        if not fn.endswith(".json"):
+            continue
+        path = os.path.join(DAYS, fn)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        stamp = (st.st_mtime_ns, st.st_size)
+        hit = _JOURNAL_DAY_CACHE.get(fn)
+        if hit is not None and hit[0] == stamp:
+            day_rows = hit[1]
+        else:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+            except (OSError, ValueError):
+                continue
+            day_rows = [(d.get("date", fn[:-5]), r)
+                        for r in (d.get("table") or [])]
+        fresh[fn] = (stamp, day_rows)
+        rows.extend(day_rows)
+    _JOURNAL_DAY_CACHE.clear()
+    _JOURNAL_DAY_CACHE.update(fresh)
+    return rows
+
+
 def save_day():
     """Write today's whole trading day to days/YYYY-MM-DD.json, every time
     anything changes.
@@ -1654,17 +1782,7 @@ def save_day():
     try:
         import csv
         import datetime as _dt
-        allrows = []
-        for fn in sorted(os.listdir(DAYS)):
-            if not fn.endswith(".json"):
-                continue
-            try:
-                with open(os.path.join(DAYS, fn), encoding="utf-8") as f:
-                    d = json.load(f)
-            except (OSError, ValueError):
-                continue
-            for r in (d.get("table") or []):
-                allrows.append((d.get("date", fn[:-5]), r))
+        allrows = _journal_all_rows()
 
         def _hhmm(t):
             if not t:
@@ -2239,7 +2357,7 @@ def _futures_brokers_safe():
     return out
 
 
-def _book_futures(order, key):
+def _book_futures(order, key, claimed=False):
     """Keep the book in step for a futures order that went to a prop broker
     (NinjaTrader) rather than Webull. Webull's own path updates the
     book itself; this covers the prop legs so a NinjaTrader-only trader still
@@ -2257,7 +2375,10 @@ def _book_futures(order, key):
         if held > 0:
             BOOK.trim(key, 1, None, "their trim (futures) —")
     elif act == "CLOSE":
-        if BOOK.claim(key):
+        # H1 sub-fix (12/6): plan_exit already claimed this close on the
+        # main book; a second claim returns False and the finish was
+        # skipped, stranding the position FILLED+closing.
+        if claimed or BOOK.claim(key):
             import positions
             BOOK.finish(key, positions.CLOSED,
                         "closed on their call (futures)", price=None)
@@ -2918,12 +3039,1634 @@ def _alert_trend_log(order):
         pass        # a label is never allowed to touch the order path
 
 
+def process_order(order):
+    """Every gate an order passes between "the reader decided" and place().
+
+    Extracted from Handler.do_POST (12/6, gateway trial) so the extension's
+    order posts and the gateway intake run the IDENTICAL gauntlet — entries-
+    only, expiry resolution, listed-contract verification, ticker check,
+    micros, bare-exit resolution, stale-expiry refusal, the edit check —
+    with no second copy to drift. Returns (http_status, message); the HTTP
+    handler replies with it, the gateway intake records it.
+
+    The STOP file is checked here as well as in do_POST: do_POST checks it
+    before parsing the body (its 423 predates the order), and this copy is
+    what stops a gateway order when STOP lands mid-trial. _place_impl checks
+    it a third time at the broker door. Same rule, every door.
+    """
+    if _stop_file_set():
+        note("BLOCKED  the STOP file is here, so nothing goes out")
+        return (423, "the STOP file is in the folder — nothing fires")
+    sym = str(order.get("symbol", "")).upper()
+    if not sym:
+        return (400, "no symbol in that order")
+    # ENTRIES ONLY (9/3, his word: "we only follow entries and let our
+    # ratchet do its thing. Remove anything we have on trims and close").
+    # A room's TRIM / CLOSE / STOPMOVE never sells here — the ratchet's
+    # stop at the broker is the only exit. The extension has the same
+    # gate; this copy is the backstop for a stale extension or any other
+    # poster. The bridge's OWN exits carry a "source" (pullback stock
+    # stop, underlying hard stop) and never touch do_POST, so they are
+    # untouched. 9/3 10:35: Ari trimmed WMT 108C, the bot's 1-lot sold
+    # out while he stayed in — that is the line this closes. Written to
+    # trades.log WITH the room's text, so the next "why did it exit?"
+    # has its answer. settings.json execution.exit_policy:"full" is
+    # the one-line way back to obeying room exits.
+    # 9/3 11:45 autopilot: the extension stamps EVERY order
+    # source:"discord-extension", so `not order.get("source")` never
+    # matched and this backstop was dead — the 11:00 "CLOSE NVDA" walked
+    # straight past it to the strike/expiry check. Only the bridge's OWN
+    # exit sources are exempt; a room poster of any name is gated.
+    if order.get("action") in ("TRIM", "CLOSE", "STOPMOVE") \
+            and str(order.get("source") or "") not in ("pullback", "under-stop"):
+        _xp = str((EXEC.get("exit_policy") or CFG.get("exit_policy")
+                   or "entries_only")).lower()
+        if _xp != "full":
+            note("EXIT-IGNORED %s %s — entries only: the ratchet owns "
+                 "the exit (%s said: %s)"
+                 % (order.get("action"), sym,
+                    str(order.get("trader") or "the room")[:30],
+                    str(order.get("raw") or "")[:100].replace("\n", " ")))
+            return (400,
+                "entries only — %s's %s on %s was noted, not traded; the "
+                "ratchet stop is the exit" %
+                (str(order.get("trader") or "the room")[:30],
+                 str(order.get("action")).lower(), sym))
+    # "BTO MNQ1 29115 quickie" — that room writes the CONTRACT COUNT onto
+    # the root, so the symbol lands here as "MNQ1": not a futures root, not
+    # a real ticker either, so it matched no gate below and the call was
+    # dropped without a single line in trades.log (8/18 22:42 and 8/25
+    # 21:38, both silent). Same shape as the bare-futures-exit and
+    # micros-only fixes further down: a known root with a small count (or a
+    # TradingView "!") stuck on the end IS that root. Only ever rewrites a
+    # symbol that is NOT already a root, so ES/NQ/NG/SI are untouched.
+    if sym not in FUT_MULT:
+        _bare = sym.rstrip("!")
+        _root = _bare.rstrip("0123456789")
+        if (_root != _bare and _root in FUT_MULT
+                and len(_bare) - len(_root) <= 2):
+            note("FUTURES  %s -> %s (that's the contract count stuck on "
+                 "the root, not a ticker)" % (sym, _root))
+            sym = _root
+            order["symbol"] = sym
+    # No ticker is ever blocked — the allowed-list filter is deleted, on
+    # his word: "no filters wanted." The one check left isn't a filter:
+    # a futures root has to be in the multiplier table, because without
+    # its multiplier the money math would be fiction.
+    if order.get("kind") == "future" and sym not in FUT_MULT:
+        note("BLOCKED  %s isn't a futures contract I know the "
+             "multiplier for" % sym)
+        return (403, "%s isn't a futures product I know — "
+                                "not sent" % sym)
+
+    cap = (HARD_MAX_SELL_QTY
+           if order.get("action") in ("CLOSE", "TRIM")
+           else (HARD_MAX_QTY if order.get("live") else HARD_MAX_QTY_DRY))
+    try:
+        qty = max(1, min(int(order.get("qty") or 1), cap))
+    except (TypeError, ValueError):
+        qty = 1
+    order["qty"] = qty
+
+    # A broker needs the exact contract. The room's "all out of AMD" doesn't
+    # have one, so the extension fills it in from what you're holding — if
+    # it arrives here empty, something upstream lost track and the right
+    # answer is to send nothing.
+    # "in SPY 747C @ 3.00" — a real entry with no date on it. The room's own
+    # rules message says contracts are weekly unless they spell out 0DTE or
+    # a date, so the date isn't missing, it's implied. Filled in here rather
+    # than in the parser so there's exactly one copy of the calendar, and
+    # only ever for an entry that already named a strike — a close still
+    # gets its contract from the position you're holding, never from a
+    # guess. Set assume_weekly_expiry to false in settings.json to turn this
+    # off and have those calls refused instead.
+    # READ THE CLUES BEFORE GUESSING (9/7). The old code jumped straight
+    # to "this week's Friday" for anything with no date. Looking at the
+    # 27 real dateless alerts in the journal, **26 of them contained a
+    # clue the caller actually gave** and the blanket Friday overrode it:
+    #
+    #   "SPCX | $143 C 4.75 MAY SWING"   -> Friday. Wrong by MONTHS.
+    #   "TSLA | $352.5 C 7.36 NEXT WEK"  -> Friday. Wrong by a WEEK.
+    #
+    # The parser already reads 0dte / 4dte / an OSI symbol / futures.
+    # These two it does not, so they are read here from the raw message.
+    # This is context, not guessing: the caller said it, we just were
+    # not listening.
+    if (order.get("action") in ("OPEN", "ADD") and order.get("strike")
+            and not order.get("expiry")):
+        _got = _expiry_from_clues(order)
+        if _got:
+            order["expiry"], _why = _got
+            note("no explicit date, but the call said %s -> %s"
+                 % (_why, order["expiry"]))
+            order["_expiry_guessed"] = True
+
+    # NOTHING IN THE MESSAGE — so ASK THE LISTING, don't assume it.
+    #
+    # The rule is one line (G, 9/10): "if it doesn't have a date, it
+    # defaults to zero DTE." What the old code did instead was split by
+    # ticker — same-day for a short hard-coded list of ETFs and indices,
+    # "a single stock has FRIDAY WEEKLIES ONLY" for everything else — and
+    # that second half was simply stale. 9/14 proved it twice inside two
+    # minutes: the dateless TSLA 357.5c the room priced at $1.42 (that
+    # day's 0DTE) was bought as the 9/18 weekly at $7.40, and the very
+    # next entry was an NVDA 210P expiring WEDNESDAY 9/16 — a midweek
+    # expiry on a single stock, which the assumption said cannot exist.
+    #
+    # So nothing is assumed now. One batched snapshot call asks Webull
+    # which of the plausible dates it actually lists for this exact
+    # contract; today wins if today is listed, otherwise the nearest date
+    # that is. The static table is kept for one job only — the answer when
+    # that lookup cannot answer — and the log says when it was used.
+    if (order.get("action") in ("OPEN", "ADD") and order.get("strike")
+            and not order.get("expiry")
+            and EXEC.get("assume_weekly_expiry", True)):
+        try:
+            _exp, _why, _asks = _dateless_expiry(sym, order)
+        except Exception:                           # noqa: BLE001
+            _exp = _why = None
+            _asks = {}
+        if _exp:
+            order["expiry"] = _exp
+            note("EXPIRY   %s %s%s had no date — using %s: %s"
+                 % (sym, order.get("strike"),
+                    str(order.get("side") or "")[:1].upper(), _exp, _why))
+            # And the caller's own premium is the check on that answer.
+            order["_expiry_guessed"] = True
+            if _asks:
+                order["_expiry_verified"] = True
+            _bad = _price_sanity(sym, order, _asks)
+            if _bad:
+                note(_bad)
+                return (403, _bad)
+
+    # AND THE CONTRACT ITSELF HAS TO EXIST (9/15). Everything above settles
+    # WHICH date; this asks the broker whether that date is real. It is the
+    # same question the dateless path already asks, now asked of the dates
+    # the caller typed out too — see _verify_listed for why a table of
+    # which names have Mon/Wed expirations cannot be trusted to stay true.
+    _nope = _verify_listed(sym, order)
+    if _nope:
+        note(_nope)
+        return (403, _nope)
+
+    # IS THAT A TICKER, OR A WORD FROM THE MESSAGE? (9/8)
+    # The reader treats a capitalised word in front of a strike as a
+    # ticker. Almost always right; occasionally catastrophic:
+    #   "...then can go with 773c."          -> OPEN WITH 773C, at market
+    #   "| EXIT ALERT Ticker: NBIS Stopped"  -> CLOSE EXIT (real one: NBIS)
+    # Blocking words one at a time never converges — blocking VERY moved
+    # the misread to GREEN, and "PROFITS FROM JUNE" produced ticker JUNE.
+    # So: extension/optionable.txt, 6,337 option roots pulled from the
+    # broker's own universe. If they do not list options on it, we do not
+    # send it. Checked against every symbol our alerts have ever produced:
+    # the 33 it blocks are all words or delisted small caps, zero real
+    # alerts. Fails OPEN and says so if the file is missing or short — a
+    # data file that failed to load must never become a silent trading halt.
+    # Rebuild: python3 refresh_optionable.py
+    try:
+        import symbols as _syms
+        _sok, _swhy = _syms.check(sym)
+        if not _sok:
+            note("NOT-A-TICKER %s — %s (%s said: %s)"
+                 % (sym, _swhy,
+                    str(order.get("trader") or "the room")[:30],
+                    str(order.get("raw") or "")[:90].replace("\n", " ")))
+            return (400, _swhy)
+    except Exception:
+        pass          # the guard itself must never stop a trade
+
+    # NO DATE, NO TRADE (9/7). G's rule: nothing assumed, nothing guessed
+    # — every number the machine acts on has to be real, polled or pulled.
+    # The weekly-expiry fill-in above is the one place a GUESS reached a
+    # real order: it fired 75 times and 18 of those became live trades.
+    # With `assume_weekly_expiry` off it no longer fires, and this says so
+    # in one clear sentence instead of letting the order die further down
+    # with an unreadable broker error. Refusing costs a missed trade;
+    # guessing buys a contract nobody named. Turn it back on in
+    # settings.json (execution.assume_weekly_expiry = true) if a room's
+    # rules genuinely make the date implied.
+    if (order.get("action") in ("OPEN", "ADD")
+            and (order.get("kind") or "option") == "option"
+            and order.get("strike") and not order.get("expiry")):
+        _nd = ("%s %s%s has NO EXPIRY in the call and guessing one is off "
+               "— nothing was sent. Post the date, or set "
+               "execution.assume_weekly_expiry back to true."
+               % (sym, order.get("strike"), order.get("side") or ""))
+        note("NO-DATE  " + _nd)
+        # process_order answers with a (status, msg) pair — the HTTP
+        # handler turns it into the reply, so a refusal here still reaches
+        # the extension as a real HTTP response. No response at all would
+        # look exactly like a dead bridge and trigger a retry. 403 is the
+        # same shape the futures-multiplier refusal above uses.
+        return (403, _nd)
+
+    # A bare futures exit ("close MGC") reaches here without its kind tag —
+    # the reader marks entries, not one-word exits — and the option gate
+    # below then demanded a strike/expiry a future never has. That block
+    # stranded a NAKED NinjaTrader MGC long on 8/21 (and MES/NFLX/MGC
+    # closes before it). A known futures root with no strike IS a future.
+    if not order.get("kind") and order.get("strike") is None \
+            and str(order.get("symbol") or "").upper() in (
+                "ES", "NQ", "MES", "MNQ", "YM", "MYM", "RTY", "M2K",
+                "CL", "MCL", "GC", "MGC"):
+        order["kind"] = "future"
+    # MICROS ONLY, ALWAYS (his rule, 8/23): a room's "NQ" or "ES" is
+    # executed as the micro — MNQ, MES — on every leg (Webull, Topstep,
+    # NinjaTrader) and for every action. Full-size NQ is $20/pt against
+    # the micro's $2; one unmapped symbol would be a 10x position.
+    if order.get("kind") == "future":
+        _MICRO = {"NQ": "MNQ", "ES": "MES", "YM": "MYM", "RTY": "M2K",
+                  "GC": "MGC", "CL": "MCL"}
+        _fs = str(order.get("symbol") or "").upper()
+        if _fs in _MICRO:
+            order["symbol"] = _MICRO[_fs]
+            note("FUTURES  %s -> %s (micros only, always)"
+                 % (_fs, order["symbol"]))
+
+    # A micro and its full-size root are ONE position. Stormzy's "ALL OUT
+    # ES" (8/21 11:36) arrived on a live MES long, found no "ES" in the
+    # book, and webull_futures answered "you're not in ES" without writing
+    # a single line — a SILENT drop, and the position stayed open. The
+    # extension rewrites this too; the same rule lives here so a stale
+    # extension can never lose an exit. Deliberately narrow: exits only,
+    # no strike, and only when the book holds the micro and NOT the plain
+    # root — so an equity sharing a futures root (CL, SI, GC) is never
+    # touched. Rewrites the SYMBOL, not just the key: webull_futures picks
+    # its contract off order["symbol"], so a key-only fix would have sold
+    # a full-size ES against a micro long.
+    if order.get("action") in ("CLOSE", "TRIM") \
+            and order.get("strike") is None and BOOK is not None:
+        _sib = FUT_MICRO_OF.get(sym)
+        try:
+            _need = bool(_sib) and not BOOK.find_by_symbol(sym) \
+                and bool(BOOK.find_by_symbol(_sib))
+        except Exception:                           # noqa: BLE001
+            _need = False
+        if _need:
+            note("FUTURES  %s exit routed to your %s position — the micro "
+                 "and its full-size root are one trade" % (sym, _sib))
+            order["symbol"] = _sib
+            order["kind"] = "future"
+            sym = _sib
+
+    if order.get("live") and order.get("action") != "TRIM" \
+            and order.get("kind") != "future" \
+            and not (order.get("strike") and order.get("expiry")):
+        # 8/24: Bullwinkle's bare "OUT NVDA 4.25" landed here and got
+        # BLOCKED while both accounts sat in his NVDA 207.5C — the book
+        # KNEW the contract; the gate never asked it. A bare exit now
+        # resolves against the book: the trader's own position in that
+        # ticker first, else the only position in it. Two different
+        # contracts held with no owner match still block — guessing which
+        # to sell is worse than asking.
+        _cands = []
+        if BOOK is not None:
+            try:
+                # rooms=True: his hand trades are not candidates (9/2)
+                _cands = [(k, BOOK.info(k))
+                          for k in BOOK.find_by_symbol(sym, rooms=True)]
+                _cands = [(k, p) for k, p in _cands if p]
+                _who = str(order.get("trader") or "").strip().lower()
+                if _who and len(_cands) > 1:
+                    _own = [(k, p) for k, p in _cands
+                            if _who in str(p.get("who") or k).lower()]
+                    if _own:
+                        _cands = _own
+            except Exception:                       # noqa: BLE001
+                _cands = []
+        if len(_cands) == 1:
+            _k, _p = _cands[0]
+            order["strike"] = _p.get("strike")
+            order["expiry"] = _p.get("expiry")
+            if not order.get("side"):
+                order["side"] = _p.get("side")
+            note("RESOLVED %s %s — bare exit matched to your held %s %s%s "
+                 "%s" % (order.get("action"), sym, sym,
+                         order.get("strike"),
+                         "C" if str(order.get("side") or "").upper().startswith("CALL") else "P",
+                         order.get("expiry") or ""))
+        else:
+            note("BLOCKED  %s %s arrived with no strike/expiry%s" %
+                 (order.get("action"), sym,
+                  " (you hold %d different %s contracts — say which)"
+                  % (len(_cands), sym) if len(_cands) > 1 else ""))
+            return (400,
+                "that order didn't say which contract (no strike or expiry), so "
+                "nothing was sent. Close it in the Webull app if you're in it.")
+
+    # An expiry in the recent past is never a real call — it's a stale
+    # repost, a scrape of an old message, or a typo. On Aug 3 a July 31
+    # contract got bought three days dead in the dry run. Recent-past
+    # only: "1/15" posted in August correctly means NEXT January (the
+    # rooms trade LEAPs), so a date more than 60 days gone rolls forward
+    # instead of refusing. One copy of this calendar, here, so every
+    # source that can reach the bridge — extension, replay, anything —
+    # goes through it in dry run and real alike.
+    if order.get("action") in ("OPEN", "ADD") and order.get("expiry") \
+            and order.get("kind") != "future":
+        stale = _expiry_recently_past(order.get("expiry"))
+        if stale:
+            note("BLOCKED  %s %s %s — expiry %s already passed (%s)" %
+                 (order.get("action"), sym, order.get("strike"),
+                  order.get("expiry"), stale))
+        if stale:
+            return (400,
+                "that contract's expiry (%s) %s — an expired option can't "
+                "be opened, so nothing was sent. If this was a fresh call, "
+                "the date was a typo; take it by hand if you mean it."
+                % (order.get("expiry"), stale))
+
+    # THE EDIT CHECK, LAST (9/14). It runs here and not earlier because
+    # the contract is only final now: the dateless-expiry lookup, the
+    # micros rewrite and the bare-exit resolver have all had their say, so
+    # "did the caller change the contract?" is asked of the same fields the
+    # broker is about to be given.
+    _revision_check(order)
+    ok, msg = place(order)
+    if ok and order.get("action") == "OPEN":
+        try:
+            _REVISIONS.record(order, tkey(order))
+        except Exception:                           # noqa: BLE001
+            pass
+    return (200 if ok else 502, msg)
+
+
+# ===== GATEWAY TRIAL (12/6) — a second pair of ears, one book =================
+# Gian's call: trial a Discord Gateway reader on a DUMMY account for ~1 week,
+# LIVE, against the extension. Both paths run the whole time; this section is
+# the arbitration that makes that safe:
+#
+#   * ONE dedup registry keyed by Discord message id (+ normalized text hash,
+#     so an EDIT is a revision, not a duplicate). The extension's order posts
+#     already carry msg.mid; the gateway posts the same id. First arrival to
+#     reach an order claims the slot; the second is logged and dropped.
+#     Double-trading is therefore structurally impossible, and failover needs
+#     no mode flip: if the gateway dies, extension posts simply start
+#     winning the claim again.
+#   * The gateway intake parses with the PRODUCTION parser (jsparse → node
+#     parser.js), falls to the same AI lane on a miss, applies the same
+#     server-checkable gates (3-minute stale refusal, 0.6 confidence hold,
+#     rooms.txt on/off, backfill suppression, reply refusal, read-only
+#     rooms, AI verify), resolves the two-message shapes against the BOOK,
+#     and fires through process_order() — the identical gauntlet the
+#     extension's posts pass. There is no parallel order path.
+#   * Every arrival from both paths is appended to
+#     gateway_trial/path_compare.jsonl; compare_paths.py turns that into the
+#     latency/miss/failover verdict at week's end.
+#   * Kill switch: settings.json gateway_reader.enabled (default false),
+#     re-read on every intake, so the flip is instant. Env
+#     GATEWAY_READER_ENABLED=1/0 overrides when set.
+#
+# What the gateway path deliberately does NOT replicate (extension-only
+# state, noted in the trial report): the voice-copy suppression (voice has
+# no message id and stays extension-only), the popup's per-room LIVE/TESTING
+# toggles (chrome storage — the bridge mirrors the live flag it last saw
+# the extension use for that room, with settings overrides), and
+# channel_disabled server switches (rooms.txt state is the bridge's truth).
+
+import hashlib as _gw_hashlib
+
+_GW_LOCK = threading.Lock()
+_GW_SEEN = {}          # (mid, text_hash) -> (claimed_at, path)
+_GW_SEEN_TTL = 600     # 10 minutes — an edit inside the window still passes
+_GW_SEEN_MAX = 5000
+_GW_ECHOES = {}        # (who, sym, side, strike, expiry, limit, day) -> ts
+_GW_LOADED = {}        # who -> {symbol, side, strike, expiry, ts, used}
+_GW_LASTCALL = {}      # (who, sym) -> {side, strike, expiry, limit, ts}
+_GW_ROOM_LIVE_OBS = {}  # room label -> (live, ts) as last posted by extension
+_GW_STATE = {"last_heartbeat": 0.0, "connected": False, "connected_at": 0.0,
+             "outage": False, "ever": False}
+_GW_CFG_CACHE = {"mtime": None, "cfg": {}}
+_GW_ROOMS_CACHE = {"mtime": None, "rooms": []}
+_GW_COMPARE = os.path.join(HERE, "gateway_trial", "path_compare.jsonl")
+_GW_VOCAB = ["SPY", "QQQ", "IWM", "DIA", "AAPL", "AMD", "NVDA", "NFLX",
+             "TSLA", "META", "MSFT", "AMZN", "GOOGL", "GOOG", "PLTR",
+             "COIN", "HOOD", "SMCI", "AVGO", "MU", "INTC", "BABA", "UBER",
+             "SNOW", "CRM", "ORCL", "BAC", "XOM"]
+_GW_BOKA_IDS = {"1288291150083653652", "1499190814482632825",
+                "1395159239164432515", "1387459050505240597"}
+_GW_VERO_IDS = {"1323708708374450247", "760694103401955378",
+                "1095502893559316482"}
+_GW_FUT_SIBLINGS = [("NQ", "MNQ"), ("ES", "MES"), ("YM", "MYM"),
+                    ("RTY", "M2K"), ("CL", "MCL"), ("GC", "MGC")]
+_GW_STALE_S = 180.0
+_GW_CONF_HOLD = 0.6
+
+
+def _gw_cfg():
+    """settings.json's gateway_reader block, re-read when the file changes.
+
+    The kill switch has to bite the moment Gian flips it, not at the next
+    bridge restart — a switch that needs a restart is a switch he will
+    discover is stale at 9:31 with real money moving."""
+    path = os.path.join(HERE, "settings.json")
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError:
+        return {}
+    if _GW_CFG_CACHE["mtime"] != mtime:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            block = data.get("gateway_reader") or {}
+            _GW_CFG_CACHE["cfg"] = block if isinstance(block, dict) else {}
+        except Exception:                               # noqa: BLE001
+            _GW_CFG_CACHE["cfg"] = {}
+        _GW_CFG_CACHE["mtime"] = mtime
+    return _GW_CFG_CACHE["cfg"]
+
+
+def _gw_enabled():
+    env = os.environ.get("GATEWAY_READER_ENABLED")
+    if env is not None and str(env).strip() != "":
+        return str(env).strip().lower() in ("1", "true", "yes", "on")
+    return bool(_gw_cfg().get("enabled"))
+
+
+def _gw_norm_text(text):
+    """The dedup identity of a message's words, path-independent.
+
+    The extension's text is DOM-rendered (markdown gone, mentions shown as
+    names); the gateway's is flattened from the API payload (markdown
+    stripped reader-side, mentions approximated). Hashing either raw would
+    make the SAME message look like two different ones and defeat the
+    registry — the one failure this whole design exists to prevent. So both
+    sides are normalized the same way here: case folded, markdown markers
+    dropped, every @mention collapsed to one token, whitespace collapsed.
+    Digits and letters survive untouched, so an edit that changes a strike,
+    side or price still changes the hash and passes as a revision."""
+    t = str(text or "").lower()
+    t = re.sub(r"<@[!&]?\d+>", "@x", t)
+    t = re.sub(r"@[\w.\-]+", "@x", t)
+    t = re.sub(r"<#\d+>", "#x", t)
+    t = re.sub(r"<a?:(\w+):\d+>", r":\1:", t)
+    t = t.replace("**", "").replace("__", "").replace("~~", "")
+    t = t.replace("`", "").replace(">", " ")
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _gw_text_hash(text):
+    return _gw_hashlib.sha256(
+        _gw_norm_text(text).encode("utf-8", "replace")).hexdigest()
+
+
+def _gw_prune_locked(now):
+    for k in [k for k, v in list(_GW_SEEN.items())
+              if now - v[0] > _GW_SEEN_TTL]:
+        _GW_SEEN.pop(k, None)
+    while len(_GW_SEEN) > _GW_SEEN_MAX:
+        oldest = min(_GW_SEEN, key=lambda k: _GW_SEEN[k][0])
+        _GW_SEEN.pop(oldest, None)
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    for k in [k for k in list(_GW_ECHOES) if k[-1] != day]:
+        _GW_ECHOES.pop(k, None)
+
+
+def _gw_claim(mid, text, path, sibling=False):
+    """Claim (mid, text) for one path. True = this arrival processes.
+
+    Sibling legs (the second contract of a two-strike call) always pass:
+    they share the message id with leg one by design and are a second
+    trade, not a duplicate. They still record, so the registry knows the
+    message was handled."""
+    mid = str(mid or "")
+    if not mid:
+        return True     # no id (voice) — outside the registry entirely
+    key = (mid, _gw_text_hash(text))
+    now = time.time()
+    with _GW_LOCK:
+        _gw_prune_locked(now)
+        prior = _GW_SEEN.get(key)
+        if prior is not None and not sibling:
+            return False
+        if prior is None:
+            _GW_SEEN[key] = (now, path)
+        return True
+
+
+def _gw_echo_key(sig, who):
+    return (caller_key(who), str(sig.get("symbol") or "").upper(),
+            str(sig.get("side") or ""), str(sig.get("strike")),
+            str(sig.get("expiry") or ""), str(sig.get("limit")),
+            time.strftime("%Y-%m-%d"))
+
+
+def _gw_echo_seen(sig, who):
+    """The extension guardCheck echo guard, server-side: the same contract
+    at the same price from the same caller already ran today — a relay
+    copy or a repost, not a second trade. Only with a posted price, exactly
+    as guardCheck has it (priceless re-entries can't be told apart)."""
+    if sig.get("action") != "OPEN" or sig.get("limit") is None:
+        return False
+    with _GW_LOCK:
+        _gw_prune_locked(time.time())
+        return _gw_echo_key(sig, who) in _GW_ECHOES
+
+
+def _gw_echo_record(sig, who):
+    if sig.get("action") != "OPEN" or sig.get("limit") is None:
+        return
+    with _GW_LOCK:
+        _GW_ECHOES[_gw_echo_key(sig, who)] = time.time()
+
+
+def _gw_note_lastcall(trader, symbol, side, strike, expiry, limit):
+    if not symbol:
+        return
+    with _GW_LOCK:
+        _GW_LASTCALL[(caller_key(trader), str(symbol).upper())] = {
+            "side": side, "strike": strike, "expiry": expiry,
+            "limit": limit, "ts": time.time()}
+
+
+def _gw_record_arrival(mid, path, discord_ts, arrived_at, event, outcome,
+                       channel_id="", room="", received_at=None):
+    """One path_compare.jsonl line per arrival, both paths. Best-effort:
+    the comparison record must never touch the trading path."""
+    try:
+        def _epoch(v):
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                return None
+            return v / 1000.0 if v > 1e12 else v
+        row = {"mid": str(mid or ""), "path": path,
+               "channel_id": str(channel_id or ""), "room": str(room or ""),
+               "event": event or "create",
+               "discord_ts": _epoch(discord_ts),
+               "arrived_at": _epoch(arrived_at),
+               "received_at": _epoch(received_at),
+               "outcome": outcome}
+        os.makedirs(os.path.dirname(_GW_COMPARE), exist_ok=True)
+        with _GW_LOCK:
+            with open(_GW_COMPARE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row) + "\n")
+    except Exception:                                   # noqa: BLE001
+        pass
+
+
+def _gw_extension_claim(order):
+    """An extension order post claims its message id. Returns (won, arrived).
+
+    Also learns two things the gateway intake needs and cannot see any
+    other way: the room's LIVE/TESTING flag as the extension last used it
+    (the toggles live in chrome storage), and the echo/last-call memory
+    that keeps a later gateway copy of the same call from firing."""
+    arrived = time.time()
+    try:
+        room_label = str(order.get("room") or "")
+        if room_label:
+            with _GW_LOCK:
+                _GW_ROOM_LIVE_OBS[room_label] = (bool(order.get("live")),
+                                                 arrived)
+        mid = str(order.get("message_id") or "")
+        if not mid:
+            return True, arrived
+        won = _gw_claim(mid, order.get("raw") or "", "extension",
+                        sibling=bool(order.get("sibling")))
+        if won and order.get("action") in ("OPEN", "ADD"):
+            _gw_echo_record(order, order.get("trader"))
+            _gw_note_lastcall(order.get("trader"), order.get("symbol"),
+                              order.get("side"), order.get("strike"),
+                              order.get("expiry"), order.get("limit"))
+        return won, arrived
+    except Exception:                                   # noqa: BLE001
+        return True, arrived    # dedup must never eat a real order by error
+
+
+def _gw_rooms():
+    try:
+        mtime = os.path.getmtime(ROOMS_TXT)
+    except OSError:
+        return []
+    if _GW_ROOMS_CACHE["mtime"] != mtime:
+        try:
+            _GW_ROOMS_CACHE["rooms"] = read_rooms()
+        except Exception:                               # noqa: BLE001
+            _GW_ROOMS_CACHE["rooms"] = []
+        _GW_ROOMS_CACHE["mtime"] = mtime
+    return _GW_ROOMS_CACHE["rooms"]
+
+
+def _gw_room_by_id(channel_id):
+    for r in _gw_rooms():
+        if str(r.get("id")) == str(channel_id):
+            return r
+    return None
+
+
+def _gw_room_live(room):
+    """Real money or paper for a gateway order in this room.
+
+    The popup's per-room toggles live in chrome storage; the bridge never
+    sees them directly. Order of truth: an explicit settings list wins
+    (gateway_reader.testing_channels / live_channels), then the live flag
+    the extension last posted an order with for this room (learned in
+    _gw_extension_claim, good for 24h), then the extension's own default —
+    live unless flipped (BORN_TESTING is empty, the 9/8 sweep cleared every
+    test flag). The trial plan tells Gian: flip a room to TESTING in the
+    popup and add it to testing_channels too, or the gateway keeps firing
+    it live while the extension papers it."""
+    cfg = _gw_cfg()
+    cid = str(room.get("id") or "")
+    testing = [str(x) for x in (cfg.get("testing_channels") or [])]
+    if cid in testing:
+        return False
+    live_list = [str(x) for x in (cfg.get("live_channels") or [])]
+    if live_list:
+        return cid in live_list
+    with _GW_LOCK:
+        obs = _GW_ROOM_LIVE_OBS.get(str(room.get("label") or ""))
+    if obs and time.time() - obs[1] < 86400:
+        return bool(obs[0])
+    return True
+
+
+def _gw_relay_unwrap(channel_id, author, text):
+    """The extension's relay unwrap, ported line for line (background.js
+    8/30 + 9/2 + 9/9): one bot account relays every trader; re-book the
+    call under the REAL trader or per-trader claims and the scoreboard
+    break. Returns (author, cfg_tweaks)."""
+    tweaks = {}
+    author = str(author or "?")
+    text = str(text or "")
+    if re.match(r"^(ztradez\s*bot|hd\s*greeter)", author, re.I):
+        m = re.match(r"\s*(?:the\s+)?([A-Za-z][\w .\-]{1,24}?)[’']s\b", text) \
+            or re.search(r"\b([A-Z][\w .\-]{1,24}?)[’']s\s+"
+                         r"(?:ideas|alerts|trades|plays|calls|entries)\b",
+                         text[:140], re.I)
+        if m:
+            author = m.group(1).strip()
+        else:
+            fm = re.search(r"#\s*[^\w#]*([a-z0-9][a-z0-9\-]{1,40})\s*•\s*"
+                           r"\d{1,2}:\d{2}\s*[AP]M\s*$", text, re.I) \
+                or re.search(r"#\s*[^\w#]*([a-z0-9][a-z0-9\-]{1,40})\s*•\s*"
+                             r"\d{1,2}:\d{2}\s*[AP]M", text, re.I)
+            if fm:
+                slug = fm.group(1).lower()
+                names = {
+                    "market-bishop": "The Market Bishop",
+                    "mr-top-hat": "MR.TOPHAT", "jpm-investments": "Jpm Options",
+                    "king-maker": "King Maker", "adex-swings": "Adex",
+                    "sir-goldman": "Sir Goldman", "are-swings": "are-alerts",
+                    "are-alerts": "are-alerts", "guru-futures": "Market Guru",
+                    "cranmer": "Cranmer", "madhatter-trades": "MadHatter",
+                    "clutchinvestments": "Clutch",
+                    "namrood-options": "Namrood", "demon": "Demon",
+                    "eva-panda": "EvaPanda", "evapanda": "EvaPanda",
+                    "kumo": "KuMo", "stormzy": "Stormzy",
+                    "nitro-trades": "Nitro Trades",
+                    "stockguy007": "stockguy007", "bullwinkle": "Bullwinkle",
+                    "top-flow": "Top Flow", "scalps": "ZT scalps",
+                }
+                author = names.get(slug, slug)
+    if str(channel_id) == "1449226651064991806":
+        m = re.search(r"from\s*[^\w]*([a-z0-9][a-z0-9\-]{1,30})", text, re.I)
+        if m:
+            slug = m.group(1).lower()
+            owls = {"shabs-sky-alerts": "shabs", "shabs": "shabs",
+                    "eli-alerts": "eli", "eli": "eli",
+                    "muggzone-options": "MuggZone",
+                    "giul-heatseeker": "Giul", "florida-man": "Florida Man",
+                    "common-stock": "Common Stock",
+                    "jon-and-kian": "Jon and Kian", "ab": "AbTrades",
+                    "tt": "TT", "eva": "Eva", "neal": "Neal"}
+            author = owls.get(slug, slug)
+            if author == "MuggZone":
+                tweaks["entry_no_verb"] = True
+            if author in ("shabs", "eli"):
+                tweaks["default_symbol"] = "SPX"
+    return author, tweaks
+
+
+def _gw_parse_cfg(room, author, text):
+    """The parser config the extension would build for this room/message.
+
+    Mirrors background.js cfg() + the per-message tweaks: allowed_symbols
+    vocabulary, dot_date / pivot_root / read_only / default_symbol /
+    entry_no_verb from the rooms.txt-derived CFG lists, Boka's bare-percent
+    and adding-is-entry dialect, index_broker, extra veto words — then the
+    relay unwrap's author tweaks on top."""
+    cid = str(room.get("id") or "")
+    allowed = sorted(set(
+        [str(x).upper() for x in (CFG.get("allowed_symbols") or [])]
+        + _GW_VOCAB))
+    cfg = {"allowed_symbols": allowed,
+           "extra_veto_words": CFG.get("extra_veto_words") or [],
+           "index_broker": EXEC.get("index_broker"),
+           "dot_date": cid in [str(x) for x in
+                               (CFG.get("dot_date_channels") or [])],
+           "pivot_root": (CFG.get("pivot_channels") or {}).get(cid),
+           "read_only": cid in [str(x) for x in
+                                (CFG.get("read_only_channels") or [])],
+           "entry_no_verb": cid in [str(x) for x in
+                                    (CFG.get("entry_no_verb_channels")
+                                     or [])]}
+    ds = (CFG.get("default_symbol_channels") or {}).get(cid)
+    if ds:
+        cfg["default_symbol"] = str(ds).upper()
+    if cid in _GW_BOKA_IDS:
+        cfg["bare_pct_trims"] = False
+        cfg["adding_is_entry"] = True
+    author, tweaks = _gw_relay_unwrap(cid, author, text)
+    cfg.update(tweaks)
+    return cfg, author
+
+
+class _GwParseUnavailable(Exception):
+    pass
+
+
+def _gw_parse(text, cfg):
+    """The production parser, server-side. Raises _GwParseUnavailable when
+    node cannot answer — the intake then stands down and the extension
+    carries the message, which is the correct failure direction."""
+    try:
+        import jsparse
+        out = jsparse.parse_many([text], [cfg])
+    except Exception as e:                              # noqa: BLE001
+        raise _GwParseUnavailable(str(e)[:160])
+    sig = dict(out[0]) if out else {}
+    sig["raw"] = text
+    return sig
+
+
+def _gw_looks_trade_like(t):
+    t = str(t or "")
+    if not t or len(t) > 400:
+        return False
+    if not re.search(r"\d", t):
+        return False
+    if not re.search(r"(^|[^A-Za-z])\$?[A-Za-z]{1,5}([^A-Za-z]|$)", t):
+        return False
+    return bool(re.search(
+        r"\b(in|out|sold|sell|selling|buy|bought|bto|stc|trim(?:med|ming)?|"
+        r"clos(?:e|ed|ing)|long|short|calls?|puts?|add(?:ed|ing)?|stopped|"
+        r"filled|entry|exit|took|target|tp|sl)\b", t, re.I))
+
+
+def _gw_same_underlying(a, b):
+    a = str(a or "").upper().strip()
+    b = str(b or "").upper().strip()
+    if a == b:
+        return True
+    return any((a in pair and b in pair) for pair in _GW_FUT_SIBLINGS)
+
+
+# S1 (12/6 latency audit): /read text cache, key (text, allowed-set),
+# TTL 60s, mirroring _IMG_SEEN. The same alert text relayed by two
+# rooms — or re-read by aiVerify seconds after the AI lane read it —
+# used to pay a second full LLM round trip (0.5–3s typical, up to the
+# whole provider budget worst-case) for a byte-identical question.
+# Cached: successful reads, and judge rejections of a real provider
+# read (deterministic for identical text). NOT cached: provider errors
+# (a retry may succeed) and the off state. Caveat, stated plainly:
+# provider nondeterminism across seconds is suppressed within the TTL —
+# the verify compares against the identical read, which is the point.
+_READ_CACHE = {}
+_READ_CACHE_TTL = 60.0
+_READ_CACHE_MAX = 512
+
+
+def _read_cache_get(text, allowed):
+    key = (text, tuple(str(a) for a in (allowed or [])))
+    hit = _READ_CACHE.get(key)
+    if hit is None:
+        return None
+    if time.time() - hit[0] > _READ_CACHE_TTL:
+        _READ_CACHE.pop(key, None)
+        return None
+    return dict(hit[1])
+
+
+def _read_cache_put(text, allowed, core):
+    key = (text, tuple(str(a) for a in (allowed or [])))
+    now = time.time()
+    for k in [k for k, v in list(_READ_CACHE.items())
+              if now - v[0] > _READ_CACHE_TTL]:
+        _READ_CACHE.pop(k, None)
+    while len(_READ_CACHE) >= _READ_CACHE_MAX:
+        oldest = min(_READ_CACHE, key=lambda k: _READ_CACHE[k][0])
+        _READ_CACHE.pop(oldest, None)
+    _READ_CACHE[key] = (now, core)
+
+
+def _ai_signal_core(text):
+    """The /read lane's core, shared by the HTTP handler and the gateway
+    intake: read_signal + judge + canonical. Returns a dict; never raises."""
+    try:
+        import ai_reader
+    except Exception as e:                              # noqa: BLE001
+        return {"ok": False, "off": True,
+                "why": "ai_reader missing: %s" % e}
+    if not ai_reader.signal_available(CFG):
+        return {"ok": False, "off": True, "why": "ai reader off"}
+    allowed = CFG.get("allowed_symbols", []) or []
+    cached = _read_cache_get(text, allowed)
+    if cached is not None:
+        return cached
+    read = ai_reader.read_signal(text, allowed, CFG)
+    ok, why, cleaned = ai_reader.judge(read, text, allowed)
+    _log_reader_usage(read, "text", ok)
+    if not ok:
+        core = {"ok": False, "why": why, "read": read}
+        # Cache only a judge verdict on a real read — never a provider
+        # error, which a retry seconds later may legitimately clear.
+        if isinstance(read, dict) and read.get("_provider") \
+                and not read.get("_error"):
+            _read_cache_put(text, allowed, core)
+        return core
+    core = {"ok": True, "canonical": ai_reader.canonical(cleaned),
+            "read": cleaned, "raw_read": read,
+            "confidence": cleaned.get("confidence", 0)}
+    _read_cache_put(text, allowed, core)
+    return core
+
+
+def _ai_image_core(images, caption):
+    """The /readimage lane's core, shared the same way."""
+    try:
+        import ai_reader
+    except Exception as e:                              # noqa: BLE001
+        return {"ok": False, "off": True,
+                "why": "ai_reader missing: %s" % e}
+    if not ai_reader.image_available(CFG):
+        return {"ok": False, "off": True, "why": "ai reader off"}
+    allowed = CFG.get("allowed_symbols", []) or []
+    read = ai_reader.read_image(images, caption, allowed, CFG)
+    if not isinstance(read, dict):
+        return {"ok": False, "why": "no read"}
+    if read.get("_error"):
+        return {"ok": False, "why": read["_error"], "read": read}
+    seen = str(read.get("_seen_text") or "")
+    check_text = (str(caption or "") + "\n" + seen).strip()
+    ok, why, cleaned = ai_reader.judge(read, check_text, allowed)
+    if ok:
+        _log_reader_usage(read, "image", ok=True)
+    if not ok:
+        return {"ok": False, "why": why, "seen": seen, "read": read}
+    return {"ok": True, "canonical": ai_reader.canonical(cleaned),
+            "read": cleaned, "raw_read": read, "seen": seen,
+            "confidence": cleaned.get("confidence", 0)}
+
+
+def _gw_ai_verify(text, sig):
+    """The extension's double-check (aiVerify): an independent AI read must
+    agree on ticker/strike/side or the entry is held. No opinion (AI off,
+    no read) never blocks — same as the extension."""
+    core = _ai_signal_core(text)
+    if not core.get("ok") or not core.get("read"):
+        return True
+    a = core["read"]
+    t_ok = (not a.get("ticker")
+            or _gw_same_underlying(a.get("ticker"), sig.get("symbol")))
+    k_ok = (a.get("strike") is None or sig.get("strike") is None
+            or float(a.get("strike")) == float(sig.get("strike")))
+    s_ok = (not a.get("side") or not sig.get("side")
+            or str(a.get("side")).upper() == str(sig.get("side")).upper())
+    return bool(t_ok and k_ok and s_ok)
+
+
+def _gw_held_positions():
+    """The BOOK's open room positions as {key: info}, hand trades excluded
+    by the resolvers that use this (adopted + ownerless = Gian's own)."""
+    if BOOK is None:
+        return {}
+    try:
+        return BOOK.snapshot().get("positions") or {}
+    except Exception:                                   # noqa: BLE001
+        return {}
+
+
+def _gw_key_who(key):
+    return str(key or "").split("|")[0].lower()
+
+
+def _gw_key_symbol(key):
+    parts = str(key or "").split("|")
+    return parts[1].upper() if len(parts) > 1 else ""
+
+
+def _gw_is_hand(p, owner):
+    return bool(p.get("adopted")) and owner in ("?", "gian", "")
+
+
+def _gw_find_held(trader, symbol):
+    """guards.js findHeld against the real BOOK: this trader's position in
+    the symbol, else the only position in it, else None. Ambiguity refuses
+    — guessing which position an add belongs to buys the wrong contract."""
+    if not symbol:
+        return None
+    held = _gw_held_positions()
+    who = caller_key(trader)
+    sym = str(symbol).upper()
+    ks = [k for k in held if _gw_key_symbol(k) == sym
+          and not _gw_is_hand(held[k], _gw_key_who(k))]
+    mine = [k for k in ks if caller_key(_gw_key_who(k)) == who]
+    if len(mine) == 1:
+        return held[mine[0]]
+    if len(mine) > 1:
+        mine.sort(key=lambda k: float(held[k].get("sent_at") or 0),
+                  reverse=True)
+        return held[mine[0]]
+    return held[ks[0]] if len(ks) == 1 else None
+
+
+def _gw_pick_held(trader):
+    """guards.js pickHeld: the trader's own newest position, else the only
+    position open. Never a hand trade."""
+    held = _gw_held_positions()
+    if not held:
+        return None
+    who = caller_key(trader)
+    keys = [k for k in held if not _gw_is_hand(held[k], _gw_key_who(k))]
+    theirs = [k for k in keys if caller_key(_gw_key_who(k)) == who]
+    if theirs:
+        theirs.sort(key=lambda k: float(held[k].get("sent_at") or 0),
+                    reverse=True)
+        return held[theirs[0]]
+    return held[keys[0]] if len(keys) == 1 else None
+
+
+def _gw_remember_loading(sig, author):
+    if sig.get("action") != "PREPARE" or not sig.get("symbol"):
+        return
+    with _GW_LOCK:
+        _GW_LOADED[caller_key(sig.get("caller") or author)] = {
+            "symbol": sig.get("symbol"), "side": sig.get("side"),
+            "strike": sig.get("strike"), "expiry": sig.get("expiry"),
+            "ts": time.time(), "used": False}
+
+
+def _gw_resolve_loaded(sig, author):
+    """guards.js resolveLoaded: a bare fill price takes its contract from
+    the same caller's LOADING call, inside the 4-hour window, named-ticker
+    disagreement refused, second price on one load becomes an ADD."""
+    if sig.get("symbol") or not sig.get("needs_loaded"):
+        return sig
+    who = caller_key(sig.get("caller") or author)
+    with _GW_LOCK:
+        loaded = dict(_GW_LOADED)
+    key = who if who in loaded else None
+    if key is None and len(loaded) == 1 and not who:
+        key = next(iter(loaded))
+    cand = loaded.get(key) if key else None
+    if not cand:
+        sig["why"] = ("they posted a fill price on its own and I can't find "
+                      "the LOADING call that goes with it — nothing was sent")
+        return sig
+    win = (CFG.get("guards") or {}).get("loading_window_seconds")
+    try:
+        window_s = float(win)
+    except (TypeError, ValueError):
+        window_s = 14400.0
+    age = time.time() - float(cand.get("ts") or 0)
+    if window_s and age > window_s:
+        sig["why"] = ("they posted a fill price on its own, but the last "
+                      "LOADING call was %d minutes ago — too long ago to "
+                      "assume it's the same trade, so nothing was sent"
+                      % round(age / 60))
+        return sig
+    if not cand.get("symbol") or cand.get("strike") is None \
+            or not cand.get("side"):
+        sig["why"] = ("they posted a fill price on its own, and the LOADING "
+                      "call before it didn't name a full contract either — "
+                      "nothing was sent")
+        return sig
+    if sig.get("named_symbol") and str(sig["named_symbol"]).upper() \
+            != str(cand["symbol"]).upper():
+        sig["why"] = ("they said %s but the last LOADING I have for them "
+                      "is %s — I won't buy a different ticker than the one "
+                      "they named, so nothing was sent"
+                      % (str(sig["named_symbol"]).upper(), cand["symbol"]))
+        return sig
+    if cand.get("used"):
+        sig["action"] = "ADD"
+        sig["needs_add"] = True
+        sig["symbol"] = cand["symbol"]
+        return _gw_resolve_add(sig, author)
+    sig["symbol"] = cand["symbol"]
+    sig["side"] = cand["side"]
+    sig["strike"] = cand["strike"]
+    sig["expiry"] = cand["expiry"]
+    with _GW_LOCK:
+        if key in _GW_LOADED:
+            _GW_LOADED[key]["used"] = True
+    sig["fire"] = True
+    sig["why"] = ("entry: %s — they posted the price on its own, and "
+                  "that's the contract %s loaded"
+                  % (_gw_human(sig), sig.get("caller") or author or "they"))
+    return sig
+
+
+def _gw_resolve_add(sig, author):
+    """guards.js resolveAdd: the contract comes from what the book holds,
+    never from the add message; a full contract you're not in is an entry
+    (the Boka dialect), a bare add with nothing held refuses."""
+    if not sig.get("needs_add"):
+        return sig
+    who = sig.get("caller") or author
+    if not sig.get("symbol"):
+        p = _gw_pick_held(who)
+        if p:
+            sig["symbol"] = p.get("symbol")
+    if not sig.get("symbol"):
+        sig["why"] = ("they added to a position and didn't name it, and I "
+                      "can't tell which one they meant — nothing was sent")
+        return sig
+    pos = _gw_find_held(who, sig["symbol"])
+    if not pos:
+        if sig.get("strike") is not None and sig.get("side") \
+                and sig.get("expiry"):
+            sig["action"] = "OPEN"
+            sig["needs_add"] = False
+            sig["qty"] = 1
+            sig["fire"] = True
+            sig["why"] = ("entry: OPEN %s %s%s %s (their \"added\" is an "
+                          "entry — you're not in it)"
+                          % (sig["symbol"], sig["strike"],
+                             "C" if str(sig["side"]).startswith("C") else "P",
+                             sig["expiry"]))
+            return sig
+        sig["why"] = ("they added to their %s, but you're not in it — "
+                      "there's nothing to average into" % sig["symbol"])
+        return sig
+    sig["side"] = pos.get("side")
+    sig["strike"] = pos.get("strike")
+    sig["expiry"] = pos.get("expiry")
+    sig["qty"] = 1
+    sig["fire"] = True
+    their_avg = sig.get("limit")
+    sig["limit"] = None
+    sig["why"] = ("averaging into %s%s" % (
+        sig["symbol"],
+        "" if their_avg is None else
+        ", their average across both is now %.2f" % float(their_avg)))
+    return sig
+
+
+def _gw_resolve_reenter(sig, author):
+    """guards.js resolveReenter: complete a "same ones" re-entry from the
+    held position or the last call on record; never double up."""
+    if not sig.get("reenter") or sig.get("action") != "OPEN":
+        return sig
+    if (CFG.get("guards") or {}).get("follow_reentries") is False:
+        sig["fire"] = False
+        sig["needs_position"] = False
+        sig["why"] = ('a re-entry ("same ones") — follow_reentries is '
+                      "off, nothing sent")
+        return sig
+    who = sig.get("caller") or author
+    sym = str(sig.get("symbol") or "").upper()
+    ref = _gw_find_held(who, sym)
+    if ref is None:
+        with _GW_LOCK:
+            ref = _GW_LASTCALL.get((caller_key(who), sym))
+    if ref:
+        if sig.get("side") is None:
+            sig["side"] = ref.get("side")
+        if sig.get("strike") is None:
+            sig["strike"] = ref.get("strike")
+        if not sig.get("expiry"):
+            sig["expiry"] = ref.get("expiry")
+        if sig.get("limit") is None and ref.get("limit") is not None:
+            sig["limit"] = ref.get("limit")
+    sig["needs_position"] = False
+    if not sig.get("symbol") or sig.get("strike") is None \
+            or not sig.get("side") or not sig.get("expiry"):
+        sig["fire"] = False
+        sig["why"] = ('a "same ones" re-entry I could not complete — no '
+                      "earlier %s call on record to copy the contract from"
+                      % sym)
+        return sig
+    cur = _gw_find_held(who, sym)
+    if cur and str(cur.get("side")) == str(sig.get("side")) \
+            and float(cur.get("strike") or 0) == float(sig["strike"]) \
+            and str(cur.get("expiry") or "") == str(sig["expiry"]):
+        sig["fire"] = False
+        sig["why"] = ('a "same ones" re-entry but you are already in %s '
+                      "%s%s — not doubling up"
+                      % (sym, sig["strike"],
+                         "C" if sig["side"] == "CALLS" else "P"))
+        return sig
+    sig["fire"] = True
+    sig["why"] = "re-entry: %s — same contract they last called" \
+        % _gw_human(sig)
+    return sig
+
+
+def _gw_resolve_symbol(sig, author):
+    """guards.js resolveSymbol, core: a bare trim/close names no ticker —
+    the trader's own position answers, else the only position open."""
+    if not sig.get("needs_position"):
+        return sig
+    p = _gw_pick_held(sig.get("caller") or author)
+    if not p:
+        sig["why"] = ("a trim with no ticker in it, and I can't tell which "
+                      "position they meant — nothing was sent")
+        return sig
+    sig["symbol"] = p.get("symbol")
+    sig["needs_position"] = False
+    sig["fire"] = True
+    sig["why"] = ("%s %s — they didn't name it, but it's the position %s "
+                  "put you in" % (
+                      "trimming" if sig.get("action") == "TRIM" else "closing",
+                      sig["symbol"], sig.get("caller") or author or "they"))
+    return sig
+
+
+def _gw_fill_from_position(sig, author):
+    """guards.js fillFromPosition: a bare exit takes its contract (and, on
+    a CLOSE, its quantity) from the held position."""
+    p = _gw_find_held(sig.get("caller") or author, sig.get("symbol"))
+    if not p:
+        return sig
+    if sig.get("strike") is None:
+        sig["strike"] = p.get("strike")
+    if not sig.get("side"):
+        sig["side"] = p.get("side")
+    if not sig.get("expiry"):
+        sig["expiry"] = p.get("expiry")
+    if sig.get("action") == "CLOSE":
+        sig["qty"] = max(1, int(p.get("qty") or 1))
+    return sig
+
+
+def _gw_human(sig):
+    bits = [str(sig.get("action") or "?"), str(sig.get("symbol") or "?")]
+    if sig.get("strike") is not None:
+        bits.append("%s%s" % (sig["strike"],
+                              "C" if str(sig.get("side") or "")
+                              .startswith("CALL") else "P"))
+    if sig.get("expiry"):
+        bits.append(str(sig["expiry"]))
+    if sig.get("limit") is not None:
+        bits.append("@ %s" % sig["limit"])
+    return " ".join(bits)
+
+
+def _gw_entry_mode():
+    mode = str(_gw_cfg().get("entry_mode") or "").lower()
+    if mode == "instant":
+        return None
+    if mode == "pullback":
+        return "pullback"
+    return "pullback" if CFG.get("rn_pullback_all") is not False else None
+
+
+def _gw_build_order(sig, qty, author, posted_s, mid, room_label, live,
+                    sibling=False):
+    """sendOrder()'s order dict, field for field — the bridge cannot tell
+    a gateway order from an extension order except by source, which is
+    the point: same fields, same gauntlet, same book."""
+    return {
+        "action": sig.get("action"), "symbol": sig.get("symbol"),
+        "side": sig.get("side"), "qty": qty,
+        "strike": sig.get("strike"), "expiry": sig.get("expiry"),
+        "limit": sig.get("limit"),
+        "trader": sig.get("caller") or author or "?",
+        "avg": sig.get("avg"),
+        "reenter": bool(sig.get("reenter")),
+        "reenter_limit": sig.get("reenter_limit"),
+        "pct": sig.get("pct"),
+        "kind": sig.get("kind") or "", "direction": sig.get("direction"),
+        "their_stop": sig.get("their_stop"),
+        "their_target": sig.get("their_target"),
+        "usd": sig.get("usd"), "be": bool(sig.get("be")),
+        "source": "gateway", "raw": sig.get("raw") or "",
+        "ts": int(time.time() * 1000),
+        "message_id": str(mid or ""), "sibling": bool(sibling),
+        "alert_at": posted_s, "seen_at": time.time(),
+        "coid": "g" + _gw_hashlib.sha1(
+            ("%s|%s|%s" % (mid, time.time(), os.urandom(6).hex()))
+            .encode()).hexdigest()[:16],
+        "live": bool(live), "swing": bool(sig.get("swing")),
+        # Round-number pullback is one global switch in the extension's
+        # Strategies tab (chrome storage — the bridge cannot see it). The
+        # gateway mirrors the same default (ON unless explicitly off) and
+        # gateway_reader.entry_mode overrides when Gian flips the tab:
+        # "instant" → no pullback, "pullback" → pullback.
+        "entry_mode": _gw_entry_mode(),
+        "room": room_label,
+    }
+
+
+def _gw_stale_refusal(sig, posted_s, when):
+    """The 3-minute stale-entry refusal (8/24 MSFT lesson), entries only.
+    Returns a log line or None."""
+    if sig.get("action") not in ("OPEN", "ADD"):
+        return None
+    if not posted_s:
+        return None
+    age = time.time() - float(posted_s)
+    if age <= _GW_STALE_S:
+        return None
+    return ("that call is %d minutes old %s — entries don't fire late, "
+            "so nothing was sent" % (round(age / 60), when))
+
+
+def gateway_intake(body):
+    """One gateway message → the same decision the extension would make.
+
+    Returns (http_status, payload). The HTTP handler is a shell around
+    this so tests drive the real logic without a socket."""
+    arrived = time.time()
+    body = body if isinstance(body, dict) else {}
+    mid = str(body.get("mid") or "")
+    cid = str(body.get("channelId") or "")
+    event = str(body.get("event") or "create")
+    text = str(body.get("text") or "")
+    author = str(body.get("author") or "?")
+    images = body.get("images") or []
+    reply = bool(body.get("reply"))
+
+    def _epoch(v):
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return None
+        return v / 1000.0 if v > 1e12 else v
+
+    posted_s = _epoch(body.get("postedAt"))
+    received_s = _epoch(body.get("receivedAt"))
+    room = _gw_room_by_id(cid)
+    label = str(room.get("label")) if room else cid
+
+    def rec(outcome):
+        _gw_record_arrival(mid, "gateway", posted_s, arrived, event,
+                           outcome, channel_id=cid, room=label,
+                           received_at=received_s)
+
+    # 1. THE KILL SWITCH, FIRST. Disabled means the gateway is not an
+    # ingestion path at all — no parse, no claim, no noise in trades.log.
+    if not _gw_enabled():
+        rec("disabled")
+        return 200, {"ok": False, "why": "gateway disabled"}
+    if room is None:
+        rec("unknown_room")
+        return 200, {"ok": False, "why": "unknown channel"}
+    if str(room.get("state")) != "on":
+        rec("room_off")
+        return 200, {"ok": False, "why": "room off"}
+    if event == "delete":
+        note("GATEWAY  a message was deleted in %s — nothing trades on a "
+             "deletion; any position from it stays with the ratchet" % label)
+        rec("deleted")
+        return 200, {"ok": True, "why": "delete recorded"}
+    # 2. BACKFILL SUPPRESSION. Anything posted before the gateway
+    # connected (minus a 60s grace for clock skew) is comparison-only:
+    # a resumed session replays what it missed, and yesterday's call is
+    # not a trade. The stale gate below would catch most of these; this
+    # catches the ones inside 3 minutes of a reconnect.
+    with _GW_LOCK:
+        connected_at = _GW_STATE["connected_at"]
+    if posted_s and connected_at and posted_s < connected_at - 60:
+        rec("backfill")
+        return 200, {"ok": True, "why": "backfill — comparison only"}
+    # 3. PARSE with the production parser, per-room config, relay unwrap.
+    cfg, author = _gw_parse_cfg(room, author, text)
+    try:
+        sig = _gw_parse(text, cfg)
+    except _GwParseUnavailable as e:
+        note("GATEWAY  parser unavailable (%s) — standing down, the "
+             "extension carries this one" % e)
+        rec("parse_unavailable")
+        return 200, {"ok": False, "why": "parser unavailable"}
+    # 4. REPLY GATE (Vero exception ported): a reply quotes an older
+    # message; the words are a repeat, not a fresh call.
+    if reply:
+        vero_real = cid in _GW_VERO_IDS and sig.get("action") and (
+            (sig["action"] == "OPEN" and sig.get("symbol")
+             and sig.get("strike") is not None)
+            or (sig["action"] != "OPEN" and sig.get("symbol")))
+        if not vero_real:
+            if sig.get("action"):
+                note("GATEWAY  that's a REPLY quoting an older message in "
+                     "%s — not a fresh call, so nothing was sent" % label)
+            rec("reply")
+            return 200, {"ok": True, "why": "reply — not a fresh call"}
+    # 5. STALE GATE, before any slow lane spends time on a dead call.
+    stale = _gw_stale_refusal(sig, posted_s, "(a re-scan or slow tab "
+                              "brought it back)")
+    if stale:
+        note("GATEWAY  stale · %s — %s" % (sig.get("caller") or author,
+                                           stale))
+        rec("stale")
+        return 200, {"ok": True, "why": "stale entry refused"}
+    posted_avg = sig.get("limit") if sig.get("action") == "ADD" else None
+    # 6. AI LANE on a regex miss, then the image lane — same order, same
+    # 0.6 confidence hold as the extension (12/6: missing confidence
+    # HOLDS, never auto-fires).
+    if not sig.get("action") and not reply and _gw_looks_trade_like(text):
+        core = _ai_signal_core(text)
+        if core.get("ok") and core.get("canonical"):
+            try:
+                sig2 = _gw_parse(core["canonical"], cfg)
+            except _GwParseUnavailable:
+                sig2 = {}
+            if sig2.get("action"):
+                conf = core.get("confidence") or 0
+                if not (conf >= _GW_CONF_HOLD):
+                    note("GATEWAY  AI read this as \"%s\" but wasn't sure "
+                         "(%d%%) — held for review, nothing sent (%s: %s)"
+                         % (core["canonical"], round(conf * 100), author,
+                            text[:60]))
+                    rec("ai_held")
+                    return 200, {"ok": True, "why": "AI read held"}
+                sig2["raw"] = text
+                sig = sig2
+    if not sig.get("action") and not reply and images:
+        core = _ai_image_core(images, text)
+        if core.get("ok") and core.get("canonical"):
+            try:
+                sig3 = _gw_parse(core["canonical"], cfg)
+            except _GwParseUnavailable:
+                sig3 = {}
+            if sig3.get("action"):
+                conf = core.get("confidence") or 0
+                if not (conf >= _GW_CONF_HOLD):
+                    note("GATEWAY  read a screenshot as \"%s\" but wasn't "
+                         "sure (%d%%) — held for review, nothing sent "
+                         "(%s)" % (core["canonical"], round(conf * 100),
+                                   author))
+                    rec("ai_held")
+                    return 200, {"ok": True, "why": "AI image read held"}
+                sig3["raw"] = text or core.get("seen") or ""
+                sig = sig3
+    # 7. STALE RE-CHECK after the slow lanes (12/6 extension rule).
+    stale = _gw_stale_refusal(sig, posted_s, "(it aged past 3 minutes "
+                              "during the AI read)")
+    if stale:
+        note("GATEWAY  stale · %s — %s" % (sig.get("caller") or author,
+                                           stale))
+        rec("stale")
+        return 200, {"ok": True, "why": "stale entry refused"}
+    # 8. RESOLVERS — the two-message shapes, against the real BOOK.
+    if sig.get("needs_position"):
+        sig = _gw_resolve_symbol(sig, author)
+    if sig.get("reenter"):
+        sig = _gw_resolve_reenter(sig, author)
+    if sig.get("action") == "PREPARE":
+        _gw_remember_loading(sig, author)
+        rec("prepare")
+        return 200, {"ok": True, "why": "loading remembered"}
+    if sig.get("needs_loaded"):
+        sig = _gw_resolve_loaded(sig, author)
+    if sig.get("needs_add"):
+        sig = _gw_resolve_add(sig, author)
+    # The ADD completion the extension does after resolveAdd: their
+    # blended average rides as avg (the bridge back-solves the add's real
+    # price), never as the limit.
+    if sig.get("action") == "ADD":
+        pos = _gw_find_held(sig.get("caller") or author, sig.get("symbol"))
+        if pos:
+            sig["side"] = pos.get("side")
+            sig["strike"] = pos.get("strike")
+            sig["expiry"] = pos.get("expiry")
+            sig["avg"] = posted_avg
+            sig["limit"] = None
+            sig["fire"] = True
+        elif not sig.get("fire"):
+            rec("add_not_held")
+            return 200, {"ok": True, "why": sig.get("why") or "not held"}
+    # 9. ENTRIES ONLY — the same backstop process_order applies, said
+    # here first so the log names the gateway as the path that heard it.
+    xp = str(EXEC.get("exit_policy") or CFG.get("exit_policy")
+             or "entries_only").lower()
+    if xp != "full" and sig.get("action") in ("TRIM", "STOPMOVE", "CLOSE"):
+        note("EXIT-IGNORED %s %s — entries only: the ratchet owns the "
+             "exit (%s said: %s) [gateway]"
+             % (sig["action"], sig.get("symbol") or "?",
+                str(sig.get("caller") or author)[:30],
+                text[:100].replace("\n", " ")))
+        rec("exit_ignored")
+        return 200, {"ok": True, "why": "entries only"}
+    # 10. READ-ONLY ROOMS: read, write it down, send nothing.
+    if cfg.get("read_only"):
+        if sig.get("action"):
+            note("GATEWAY  read-only · %s — would have read this as: %s "
+                 "(%s)" % (sig.get("caller") or author, _gw_human(sig),
+                           sig.get("why") or ""))
+        rec("readonly")
+        return 200, {"ok": True, "why": "read-only room"}
+    if not sig.get("action") or not sig.get("fire"):
+        if sig.get("action"):
+            note("GATEWAY  %s — %s (%s: %s)"
+                 % (_gw_human(sig), sig.get("why") or "not fired",
+                    author, text[:60]))
+        rec("no_fire")
+        return 200, {"ok": True, "why": sig.get("why") or "no call"}
+    # 11. FUTURES SWITCH + CALLER GATES (server-checkable subset; the
+    # popup caller switch is enforced again in _place_impl).
+    if sig.get("kind") == "future" and EXEC.get("futures_enabled") is False:
+        note("GATEWAY  %s — futures switch is explicitly off; read and "
+             "logged, nothing sent" % _gw_human(sig))
+        rec("futures_off")
+        return 200, {"ok": True, "why": "futures off"}
+    caller = sig.get("caller") or author
+    follow = [str(x).lower() for x in (CFG.get("follow_admins") or [])]
+    if follow and str(caller).lower() not in follow:
+        rec("not_followed")
+        return 200, {"ok": True, "why": "caller not followed"}
+    # 12. AI VERIFY on entries — the extension's double-check, same
+    # default (on), settings-overridable for the trial.
+    if sig["action"] in ("OPEN", "ADD") \
+            and _gw_cfg().get("ai_verify", True) is not False:
+        if not _gw_ai_verify(text, sig):
+            note("GATEWAY  double-check disagrees on %s — held for "
+                 "review, nothing sent (%s: %s)"
+                 % (_gw_human(sig), author, text[:60]))
+            rec("verify_held")
+            return 200, {"ok": True, "why": "AI verify held"}
+        stale = _gw_stale_refusal(sig, posted_s, "(it aged past 3 "
+                                  "minutes during the double-check)")
+        if stale:
+            note("GATEWAY  stale · %s — %s" % (caller, stale))
+            rec("stale")
+            return 200, {"ok": True, "why": "stale entry refused"}
+    if sig["action"] == "CLOSE":
+        sig = _gw_fill_from_position(sig, author)
+    live = _gw_room_live(room)
+    testing = not live
+    # 13. "ALL OUT" FAN-OUT (exit_policy full only reaches here): one
+    # CLOSE per position this trader holds, each its own order.
+    if sig.get("all") and sig["action"] == "CLOSE":
+        held = _gw_held_positions()
+        mine = [(k, p) for k, p in held.items()
+                if caller_key(_gw_key_who(k)) == caller_key(caller)
+                and not _gw_is_hand(p, _gw_key_who(k))]
+        if not mine:
+            rec("no_fire")
+            return 200, {"ok": True, "why": "nothing held to close"}
+        if not _gw_claim(mid, text, "gateway"):
+            rec("duplicate")
+            return 200, {"ok": True, "why": "duplicate"}
+        sent = 0
+        for _k, p in mine:
+            one = dict(sig, symbol=p.get("symbol"), side=p.get("side"),
+                       strike=p.get("strike"), expiry=p.get("expiry"),
+                       qty=max(1, int(p.get("qty") or 1)), all=False)
+            order = _gw_build_order(one, one["qty"], author, posted_s,
+                                    mid, label, live)
+            status, _msg = process_order(order)
+            sent += 1 if status == 200 else 0
+        rec("fired" if sent else "refused")
+        return 200, {"ok": bool(sent), "why": "all-out fan-out"}
+    # 14. SIZING — the extension's formula: strategy on → 1; testing →
+    # 5 (futures 3); live → clampQty (entries 1, exits the held count).
+    strat_on = bool((CFG.get("strategy") or {}).get("enabled"))
+    if strat_on and sig["action"] in ("OPEN", "ADD"):
+        qty = 1
+    elif testing and sig["action"] in ("OPEN", "ADD"):
+        qty = 3 if sig.get("kind") == "future" else int(sig.get("qty") or 5)
+    elif sig["action"] in ("CLOSE", "TRIM"):
+        qty = max(1, int(sig.get("qty") or 1))
+    else:
+        qty = 1
+    # 15. DUPLICATE PEEK, ECHO, CLAIM. The peek only orders the labels:
+    # the same MESSAGE arriving twice is a duplicate; the same CALL in a
+    # different message is an echo. The claim itself stays atomic below.
+    with _GW_LOCK:
+        _seen = (str(mid), _gw_text_hash(text)) in _GW_SEEN if mid else False
+    if _seen:
+        note("DEDUP    gateway copy of %s in %s dropped — the extension "
+             "path claimed this message first" % (mid, label))
+        rec("duplicate")
+        return 200, {"ok": True, "why": "duplicate"}
+    # The claim is the arbitration: taken only now, with a fireable
+    # order in hand, so a gateway parse that produces nothing never
+    # blocks the extension's copy of the same message.
+    if _gw_echo_seen(sig, caller):
+        note("GATEWAY  %s — that exact call (same contract, same price) "
+             "already ran today; reads like a repost, not a new trade"
+             % _gw_human(sig))
+        rec("echo")
+        return 200, {"ok": True, "why": "echo"}
+    if not _gw_claim(mid, text, "gateway"):
+        note("DEDUP    gateway copy of %s in %s dropped — the extension "
+             "path claimed this message first" % (mid, label))
+        rec("duplicate")
+        return 200, {"ok": True, "why": "duplicate"}
+    _gw_echo_record(sig, caller)
+    _gw_note_lastcall(caller, sig.get("symbol"), sig.get("side"),
+                      sig.get("strike"), sig.get("expiry"),
+                      sig.get("limit"))
+    # 16. FIRE through the identical gauntlet.
+    order = _gw_build_order(sig, qty, author, posted_s, mid, label, live)
+    status, msg = process_order(order)
+    rec("fired" if status == 200 else "refused")
+    # 17. SECOND STRIKE legs — one contract each, only after leg one was
+    # accepted, sibling-flagged so the registry lets them through.
+    if status == 200 and sig.get("also"):
+        for leg2 in sig["also"]:
+            leg = dict(sig, strike=leg2.get("strike"),
+                       side=leg2.get("side") or sig.get("side"),
+                       expiry=(sig.get("expiry")
+                               if leg2.get("expiry") is None
+                               else leg2.get("expiry")),
+                       limit=(leg2.get("limit")
+                              if leg2.get("limit") not in (None, 0)
+                              else sig.get("limit")),
+                       also=[])
+            _gw_claim(mid, text, "gateway", sibling=True)
+            order2 = _gw_build_order(leg, 1, author, posted_s, mid,
+                                     label, live, sibling=True)
+            status2, _msg2 = process_order(order2)
+            _gw_record_arrival(mid, "gateway", posted_s, time.time(),
+                               event,
+                               "sibling_fired" if status2 == 200
+                               else "sibling_refused",
+                               channel_id=cid, room=label,
+                               received_at=received_s)
+    return 200, {"ok": status == 200, "why": msg, "status": status}
+
+
+def _gw_heartbeat(body):
+    """The reader's 10-second pulse. Tracks connected_at for the backfill
+    gate and names the recovery when an outage ends."""
+    now = time.time()
+    body = body if isinstance(body, dict) else {}
+    connected = bool(body.get("connected"))
+    with _GW_LOCK:
+        was_outage = _GW_STATE["outage"]
+        was_connected = _GW_STATE["connected"]
+        _GW_STATE["last_heartbeat"] = now
+        _GW_STATE["connected"] = connected
+        _GW_STATE["ever"] = True
+        if connected and not was_connected:
+            ca = body.get("connectedAt")
+            try:
+                ca = float(ca) / 1000.0 if float(ca) > 1e12 else float(ca)
+            except (TypeError, ValueError):
+                ca = now
+            _GW_STATE["connected_at"] = min(ca, now)
+        if connected:
+            _GW_STATE["outage"] = False
+    if connected and was_outage:
+        note("GATEWAY BACK — gateway path carrying ingestion again "
+             "(the extension never stopped)")
+    return {"ok": True, "enabled": _gw_enabled()}
+
+
+def _gw_failover_check():
+    """One pass of the failover watch. Returns True when it named an
+    outage. Split from the loop so tests drive the real logic."""
+    if not _gw_enabled():
+        with _GW_LOCK:
+            _GW_STATE["outage"] = False
+        return False
+    with _GW_LOCK:
+        ever = _GW_STATE["ever"]
+        last = _GW_STATE["last_heartbeat"]
+        outage = _GW_STATE["outage"]
+    if not ever or outage or not last:
+        return False
+    silent = time.time() - last
+    if silent <= 30:
+        return False
+    try:
+        import market_hours as _mh
+        open_now = _mh.is_open("option") or _mh.is_open("future")
+    except Exception:                                   # noqa: BLE001
+        open_now = True
+    if not open_now:
+        return False
+    with _GW_LOCK:
+        _GW_STATE["outage"] = True
+    note("GATEWAY SILENT — no gateway heartbeat for %ds; "
+         "extension path carrying ingestion" % int(silent))
+    return True
+
+
+def _gw_failover_watch():
+    """Names the failover when it happens. Orders never depend on this
+    thread — the extension carries ingestion either way; the log line is
+    the record that the safety architecture did its job."""
+    while True:
+        try:
+            time.sleep(10)
+            _gw_failover_check()
+        except Exception:                               # noqa: BLE001
+            time.sleep(5)
+
+
+def _gw_start_failover_watch():
+    t = threading.Thread(target=_gw_failover_watch, daemon=True,
+                         name="gateway-failover-watch")
+    t.start()
+    return t
+
+
+
 def place(order):
     """Retry-safe wrapper around the real placement. The extension retries an
     order the socket refused (a bridge restart). If a retry lands after a first
     copy was already handled, return that first result instead of placing the
-    same real trade twice. Only OPEN/ADD are deduped — trims/closes are already
-    idempotent against the book (nothing to sell twice)."""
+    same real trade twice. OPEN/ADD/TRIM/CLOSE/STOPMOVE are all deduped
+    (H11, 12/6 audit): a TRIM whose response was lost is NOT idempotent — the
+    retry would sell a second chunk — and a retried CLOSE/STOPMOVE must
+    replay the first result, not re-run against a book that already moved."""
     # ALERT TAPE (9/11) — FIRST LINE, ON PURPOSE. Every parsed entry gets its
     # contract registered for price recording HERE, before anything has
     # decided whether it will fill. Filled, refused for buying power, paper,
@@ -2936,7 +4679,8 @@ def place(order):
     _alert_tape_register(order)
     _alert_trend_log(order)
     coid = str(order.get("coid") or "").strip()
-    dedupe = coid and order.get("action") in ("OPEN", "ADD")
+    dedupe = coid and order.get("action") in (
+        "OPEN", "ADD", "TRIM", "CLOSE", "STOPMOVE")
     _my_event = None
     if dedupe:
         # F10 (9/11 audit): claim the coid HERE, inside the lock, before
@@ -3092,6 +4836,32 @@ def _stop_file_set():
             or os.path.exists(os.path.join(HERE, "STOP.txt")))
 
 
+def _entry_state_refusal(action, state):
+    """H5 (12/6 audit): the book-state guard an entry buy never had.
+
+    entry_sent() treats only a FILLED predecessor as "adding"; a WORKING
+    predecessor is overwritten wholesale — new order_id, qty reset — and the
+    first resting bid is orphaned: both fill-watchers probe the second
+    order, the first is never cancelled at its deadline, and it can fill
+    hours later into a trade the room has left. So: OPEN/ADD refuse while
+    a bid on this key is WORKING, and OPEN refuses when the key is already
+    FILLED (the UBER RULE's "one contract, one entry" — an ADD is the way
+    to size up, and re-entry after a DONE state stays allowed). The ECHO
+    window below remains the cross-trader guard. Returns a refusal
+    sentence, or None to proceed."""
+    if action not in ("OPEN", "ADD"):
+        return None
+    if state == positions.WORKING:
+        return ("a bid on this contract is still resting — this %s was "
+                "refused so it can't overwrite the working order and "
+                "orphan the first bid" % action)
+    if action == "OPEN" and state == positions.FILLED:
+        return ("already holding this contract — a second OPEN was "
+                "refused (one contract, one entry; an ADD is the way "
+                "to size up)")
+    return None
+
+
 def _place_impl(order):
     """Returns (ok, message). Never raises — a crash here would look to the
     extension exactly like a rejected order, and you'd never know which."""
@@ -3142,6 +4912,17 @@ def _place_impl(order):
         note("SLACK    switch unreadable (%s) — the entry rests at the "
              "caller's price" % str(_ese)[:90])
     key = find_key(order) if BOOK is not None else tkey(order)
+
+    # H5 (12/6 audit): refuse an entry that would overwrite a WORKING bid
+    # or double-enter a FILLED key. See _entry_state_refusal.
+    if action in ("OPEN", "ADD") and BOOK is not None:
+        try:
+            _state_refusal = _entry_state_refusal(action, BOOK.state_of(key))
+        except Exception:                               # noqa: BLE001
+            _state_refusal = None
+        if _state_refusal:
+            note("REFUSED  %s %s — %s" % (action, sym, _state_refusal))
+            return False, _state_refusal
 
     # Final session policy lives on the bridge too, at the dispatch boundary.
     # The extension remains the friendly early warning; this is the authority
@@ -3633,7 +5414,8 @@ def _place_impl(order):
             if use_webull:
                 try:
                     import webull_futures
-                    ok, msg = webull_futures.execute(client, BOOK, order, key, note)
+                    ok, msg = webull_futures.execute(
+                        client, BOOK, order, key, note, claimed=claimed)
                     results.append(msg)
                     if ok:
                         any_sent, book_done = True, True
@@ -3682,7 +5464,7 @@ def _place_impl(order):
                 if sent:
                     any_sent = True
                     if BOOK is not None and not book_done:
-                        _book_futures(order, key)
+                        _book_futures(order, key, claimed=claimed)
                         book_done = True
 
             if not any_sent and claimed:
@@ -3971,10 +5753,17 @@ def _place_impl(order):
                          "confirmed filled (tried twice, repriced once). "
                          "Still HOLDING, stop re-armed; the watchdog keeps "
                          "trying." % order["symbol"])
-                    return True, ("that close on %s couldn't be confirmed "
-                                  "filled — still holding, stop is back in "
-                                  "place, and it'll keep retrying."
-                                  % order["symbol"])
+                    # M5 (12/6 audit): this used to return True, so the
+                    # underlying-level watchers stood down after one
+                    # failed attempt and only the wider premium stop was
+                    # left. False + the UNCONFIRMED-CLOSE marker tells
+                    # every watcher to stay armed and retry while the
+                    # position is still FILLED.
+                    return False, ("UNCONFIRMED-CLOSE: that close on %s "
+                                   "couldn't be confirmed filled — still "
+                                   "holding, stop is back in place, and "
+                                   "the watchers stay armed and keep "
+                                   "retrying." % order["symbol"])
                 note("SOLD     %s — closed at %.2f" % (order["symbol"], float(_px)))
                 # NAME THE REAL SELLER (9/10). Under ENTRIES ONLY the room
                 # never sells; every CLOSE that reaches here is the bridge's
@@ -4628,6 +6417,32 @@ def real_futures_buying_power():
 
 
 class Handler(BaseHTTPRequestHandler):
+    # F-S4 (12/6 ingestion audit): HTTP/1.1 keep-alive on the bridge
+    # door. _reply always sends Content-Length, so connections can be
+    # reused instead of paying a TCP handshake + thread spawn per
+    # extension post (measured p99 10.9ms -> 0.57ms). The care it
+    # requires: every request body must be fully consumed or the next
+    # request on the connection parses garbage — do_POST pre-reads the
+    # body once into a BytesIO every handler then reads from, do_GET
+    # drains any body a GET improbably carries, and oversize bodies
+    # close the connection outright. timeout reaps idle keep-alive
+    # sockets; fetch reopens transparently.
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    def setup(self):
+        super().setup()
+        # Keep-alive without NODELAY measured 41ms p50 on loopback:
+        # _reply writes headers line-by-line on an unbuffered wfile,
+        # and Nagle holds the small segments against the client's
+        # delayed ACK. The extension's fetch pays the same tax.
+        try:
+            import socket as _sock
+            self.request.setsockopt(_sock.IPPROTO_TCP,
+                                    _sock.TCP_NODELAY, 1)
+        except Exception:                               # noqa: BLE001
+            pass
+
     def _reply(self, code, msg):
         body = msg.encode("utf-8")
         try:
@@ -4722,8 +6537,10 @@ class Handler(BaseHTTPRequestHandler):
                                    if WB is not None else None,
                 # Prop accounts: names only, never credentials.
                 "simulation": CFG.get("simulation", {}),
-                # The one-click bracket strategy (1 contract, +15%/-15%), so the
-                # popup toggle can show its true state after a reload.
+                # The one-click bracket strategy (1 contract, born stop +
+                # ratchet ladder — the live numbers ride as ratchet_live
+                # below), so the popup toggle can show its true state
+                # after a reload.
                 "strategy": CFG.get("strategy", {}),
                 # The ladder AS IT RUNS — born from settings, arm/lock/step
                 # from ratchet_tiers — so the popup paints the real numbers
@@ -4781,7 +6598,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ai_key_status": AI_KEY_STATUS,
                 "ai_provider_keys_saved": {
                     provider: bool((CFG.get("ai_provider_keys") or {}).get(provider))
-                    for provider in ("openai", "gemini", "perplexity")},
+                    for provider in ("muse", "openai", "gemini", "perplexity")},
                 "pocket_scalps_only": bool(CFG.get("pocket_scalps_only")),
                 # Swings paused (9/4). Shown in the popup so the state is
                 # never a guess — a silent gate that refuses trades is the
@@ -4827,9 +6644,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _flatten(self):
         """Close a REAL Webull position by symbol — the popup's one-click exit of
-        a position the book may have lost track of (a restart). Sells at the
-        market via the broker directly; also clears it from the book so the popup
-        updates. Local-only (127.0.0.1)."""
+        a position the book may have lost track of (a restart). Local-only
+        (127.0.0.1).
+
+        H8 (12/6 audit): this used to call wb.flatten(sym), which returns
+        after the FIRST symbol match and sells on acceptance — then book
+        EVERY key in the symbol closed (live and paper alike), and on a
+        broker error force_drop the book record of a position the broker
+        still held. The panic button lied in both directions. Now it
+        works per contract, on the account the ✕ belongs to (extras
+        included): WORKING bids are pulled; FILLED contracts are claimed
+        (which pulls the resting stop first), sold through the same
+        _sell_confirmed the room-close path uses, and finished only on a
+        confirmed fill; a book entry is dropped by force only when a
+        FRESH broker read proves that exact contract flat. Broker rows
+        with no book key — the lost-track case this button exists for —
+        are sold confirmed per contract. A failed sell releases the
+        claim (stop re-armed) and says so; nothing is booked closed that
+        did not fill."""
         try:
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n) or b"{}")
@@ -4842,54 +6674,251 @@ class Handler(BaseHTTPRequestHandler):
         # order, and a live ✕ must not hit the sandbox. Falls back sensibly.
         want_live = bool(body.get("live"))
         wb = (WB_LIVE if want_live else WB_PAPER) or WB
-        if wb is None or not hasattr(wb, "flatten"):
+        if wb is None or not hasattr(wb, "sell"):
             return self._json(200, {"ok": False,
                 "message": "no Webull connection to close it — do it in the app."})
-        # Is the BROKER actually holding this? That decides what ✕ means:
-        # a real position has to be sold; a book-only ghost just has to go.
-        try:
-            held = any(str(r.get("symbol") or "").upper() == sym
-                       for r in (broker_positions() or []))
-        except Exception:                                   # noqa: BLE001
-            held = True         # can't tell -> assume real, never fake a sale
-        err = None
-        msg = ""
-        try:
-            msg = wb.flatten(sym)
-        except Exception as e:                              # noqa: BLE001
-            err = e
-        _POS["t"] = 0.0                         # force the next /positions refetch
-        if BOOK is not None:
+
+        def _side_word(v):
+            return ("CALLS" if str(v or "").upper().startswith("C")
+                    else "PUTS")
+
+        def _same_contract(p, r):
+            if str(r.get("symbol") or "").upper() != sym:
+                return False
+            if r.get("side") and p.get("side") \
+                    and _side_word(r.get("side")) != _side_word(p.get("side")):
+                return False
             try:
-                keys = [k for k, p in list(getattr(BOOK, "_pos", {}).items())
-                        if str((p or {}).get("symbol") or "").upper() == sym]
-                for k in keys:
-                    if BOOK.claim(k):
-                        BOOK.finish(k, positions.CLOSED,
-                                    "closed from the popup", price=None)
-                # Whatever the broker said, the book must not keep showing a
-                # position ✕ was pressed on. claim() refuses a stuck "closing"
-                # entry and flatten() REFUSES futures outright, which is how
-                # ghosts became unclickable — so sweep the remainder by force.
-                if not held or err is not None:
-                    dropped = BOOK.force_drop(sym, live=want_live)
-                    if dropped and not held:
-                        note("FLATTEN  %s wasn't at the broker — removed %d "
-                             "stale book entr%s" % (sym, dropped,
-                                                    "y" if dropped == 1 else "ies"))
-                        return self._json(200, {"ok": True,
-                            "message": "%s wasn't open at Webull — cleared it "
-                                       "from the book." % sym})
-            except Exception:                   # noqa: BLE001
+                if p.get("strike") is not None and r.get("strike") is not None \
+                        and abs(float(p["strike"]) - float(r["strike"])) > 0.001:
+                    return False
+            except (TypeError, ValueError):
                 pass
-        if err is not None:
-            note("FLATTEN  %s FAILED -> %s" % (sym, err))
-            return self._json(200, {"ok": False,
-                "message": "couldn't close %s: %s" % (sym, str(err)[:140])})
+            if p.get("expiry") and r.get("expiry"):
+                try:
+                    from webull_options import expiry_to_date as _e2d
+                    if _e2d(p.get("expiry")) != _e2d(r.get("expiry")):
+                        return False
+                except Exception:                       # noqa: BLE001
+                    if str(p.get("expiry"))[:10] != str(r.get("expiry"))[:10]:
+                        return False
+            return True
+
+        def _label(p):
+            return "%s %s%s %s" % (
+                sym, p.get("strike"),
+                "C" if _side_word(p.get("side")) == "CALLS" else "P",
+                p.get("expiry") or "")
+
+        def _fresh_rows(client):
+            try:
+                rows = client.positions() or []
+                return rows, bool(getattr(client, "last_read_ok", False))
+            except Exception:                           # noqa: BLE001
+                return [], False
+
+        def _flatten_book(book, client, tag):
+            """Per-contract flatten of one book+client. -> (done, failed,
+            booked) where booked = the contracts this book accounted
+            for, so broker rows outside it can be handled after."""
+            done, failed, booked = [], [], []
+            if book is None:
+                return done, failed, booked
+            rows, read_ok = _fresh_rows(client)
+            keys = [(k, dict(p or {}))
+                    for k, p in list(getattr(book, "_pos", {}).items())
+                    if str((p or {}).get("symbol") or "").upper() == sym
+                    and bool((p or {}).get("live")) == want_live]
+            for k, p in keys:
+                booked.append(p)
+                st = p.get("state")
+                if st == positions.WORKING:
+                    try:
+                        held = book.cancel_entry(k, "closed from the popup")
+                    except Exception as e:              # noqa: BLE001
+                        failed.append("%s%s: couldn't pull the resting "
+                                      "bid (%s)" % (tag, _label(p),
+                                                    str(e)[:80]))
+                        continue
+                    if not held:
+                        done.append("%s%s bid pulled (never filled)"
+                                    % (tag, _label(p)))
+                        continue
+                    p = book.info(k) or p
+                    st = p.get("state")
+                if st != positions.FILLED or int(p.get("qty") or 0) <= 0:
+                    continue
+                qty = int(p.get("qty") or 0)
+                bqty = (sum(int(r.get("qty") or 0) for r in rows
+                            if _same_contract(p, r))
+                        if read_ok else None)
+                if read_ok and bqty == 0:
+                    # Proven flat in THIS contract: the book may close.
+                    # claim() first (it records a stop-fill itself when
+                    # the stop won); force only this key when claim
+                    # refuses a stuck closing flag.
+                    if book.claim(k):
+                        book.finish(k, positions.CLOSED,
+                                    "closed from the popup — broker "
+                                    "already flat in this contract",
+                                    price=None)
+                    else:
+                        book.force_drop_key(
+                            k, "closed from the popup — broker proven "
+                               "flat in this contract")
+                    done.append("%s%s already flat at Webull — book "
+                                "cleared" % (tag, _label(p)))
+                    continue
+                if not book.claim(k):
+                    now_st = book.state_of(k)
+                    if now_st in (positions.CLOSED, positions.FAILED) \
+                            or int(book.qty_of(k) or 0) <= 0:
+                        done.append("%s%s already closed (its stop got "
+                                    "there first)" % (tag, _label(p)))
+                    else:
+                        failed.append("%s%s is already being closed — "
+                                      "left to that exit"
+                                      % (tag, _label(p)))
+                    continue
+                try:
+                    from occ import build as _occ_b
+                    _occ = _occ_b(sym, p.get("expiry"), p.get("side"),
+                                  p.get("strike"))
+                except Exception:                       # noqa: BLE001
+                    _occ = None
+                ref = p.get("fill") or p.get("their_price")
+                try:
+                    _qb = getattr(book, "quotes", None)
+                    if _qb is not None and _occ:
+                        _a, _b, _r = _qb.get(_occ)
+                        if _b:
+                            ref = float(_b)
+                except Exception:                       # noqa: BLE001
+                    pass
+                sell_qty = qty if bqty is None else (min(qty, bqty) or qty)
+                try:
+                    ok, px = book._sell_confirmed(
+                        client, k, _occ, sym, p.get("side"),
+                        p.get("strike"), p.get("expiry"), sell_qty, ref)
+                except Exception as e:                  # noqa: BLE001
+                    ok, px = False, None
+                    failed.append("%s%s sell errored (%s) — still "
+                                  "holding, stop re-armed"
+                                  % (tag, _label(p), str(e)[:80]))
+                if ok:
+                    book.finish(k, positions.CLOSED,
+                                "closed from the popup",
+                                price=float(px) if px else None)
+                    done.append("%s%s sold%s" % (
+                        tag, _label(p),
+                        (" at %.2f" % float(px)) if px else ""))
+                else:
+                    book.release(k)
+                    if not any(_label(p) in f for f in failed):
+                        failed.append("%s%s sell not confirmed filled — "
+                                      "still holding, stop re-armed"
+                                      % (tag, _label(p)))
+            return done, failed, booked
+
+        done, failed, booked = _flatten_book(BOOK, wb, "")
+        if want_live:
+            for _x in WB_EXTRA:
+                _d, _f, _b = _flatten_book(_x["book"], _x["client"],
+                                           "[%s] " % _x["name"])
+                done += _d
+                failed += _f
+                booked += _b
+
+        # Broker rows in this symbol that NO book accounted for — the
+        # restart-lost-it case. Sell confirmed per contract; futures
+        # rows are refused in words (the Webull close path is options
+        # only), never silently skipped.
+        rows, read_ok = _fresh_rows(wb)
+        if read_ok:
+            for r in rows:
+                if str(r.get("symbol") or "").upper() != sym:
+                    continue
+                rq = int(r.get("qty") or 0)
+                if rq <= 0:
+                    continue
+                if any(_same_contract(p, r) for p in booked):
+                    continue
+                if r.get("kind") == "future":
+                    failed.append("%s is a futures position at Webull — "
+                                  "close it in the broker app" % sym)
+                    continue
+                _rp = {"side": r.get("side"), "strike": r.get("strike"),
+                       "expiry": r.get("expiry")}
+                try:
+                    _t = wb.sell(sym, r.get("side") or "CALLS",
+                                 r.get("strike"), r.get("expiry"), rq,
+                                 ref_price=r.get("last"))
+                    _oid = _t.get("order_id") if isinstance(_t, dict) else None
+                    _filled = False
+                    _fpx = None
+                    _deadline = time.time() + 25
+                    _waits = [0.0, 0.5, 1.0, 2.0, 3.0]
+                    _wi = 0
+                    while _oid and time.time() < _deadline:
+                        time.sleep(_waits[min(_wi, len(_waits) - 1)])
+                        _wi += 1
+                        _st2, _fq, _avg = wb.order_status(_oid)
+                        if str(_st2 or "").lower().startswith("fill") \
+                                or int(_fq or 0) >= rq:
+                            _filled = True
+                            _fpx = _avg
+                            break
+                        if str(_st2 or "").lower() in (
+                                "dead", "cancelled", "canceled",
+                                "rejected", "failed", "expired"):
+                            break
+                    if _filled:
+                        done.append("%s x%d sold at Webull (wasn't on "
+                                    "the book)%s" % (
+                                        _label(_rp), rq,
+                                        (" at %.2f" % float(_fpx))
+                                        if _fpx else ""))
+                    else:
+                        if _oid:
+                            try:
+                                wb.cancel(_oid)
+                            except Exception:           # noqa: BLE001
+                                pass
+                        failed.append("%s x%d at Webull: sell not "
+                                      "confirmed filled — still "
+                                      "holding there" % (_label(_rp), rq))
+                except Exception as e:                  # noqa: BLE001
+                    failed.append("%s at Webull: sell failed (%s)"
+                                  % (_label(_rp), str(e)[:100]))
+
+        _POS["t"] = 0.0                         # force the next /positions refetch
+        parts = done + failed
+        if not parts:
+            msg = ("no open %s position to close%s" % (
+                sym, "" if read_ok else
+                " (and the broker read didn't answer, so nothing was "
+                "dropped on a guess)"))
+            note("FLATTEN  %s -> %s" % (sym, msg))
+            return self._json(200, {"ok": bool(read_ok), "message": msg})
+        msg = "; ".join(parts)
         note("FLATTEN  %s -> %s" % (sym, msg))
-        return self._json(200, {"ok": True, "message": msg})
+        return self._json(200, {"ok": not failed, "message": msg})
 
     def do_GET(self):
+        # F-S4: a GET carrying a body (rare, but fetch can) must not
+        # leave bytes unread on a kept-alive connection.
+        try:
+            _gn = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            _gn = 0
+        if _gn > 0:
+            try:
+                if _gn > 1024 * 1024:
+                    self.close_connection = True
+                else:
+                    self.rfile.read(_gn)
+            except Exception:                           # noqa: BLE001
+                self.close_connection = True
         # Report links are often viewed in Codex's browser, whose links cannot
         # force an external Chrome handoff. This narrow localhost-only route
         # needs no bridge token because clicked report links cannot attach it.
@@ -5353,6 +7382,33 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError) as e:
             return self._json(200, {"ok": False, "why": str(e)[:120]})
 
+    def _gateway_message(self):
+        """One Discord message from the gateway reader (12/6 trial). All
+        decisions live in gateway_intake(); this shell only moves bytes.
+        The kill switch is inside the intake, first thing it checks."""
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            if n < 1 or n > 65536:
+                return self._json(400, {"ok": False, "why": "bad_size"})
+            body = json.loads(self.rfile.read(n))
+        except Exception:                                   # noqa: BLE001
+            return self._json(400, {"ok": False, "why": "unreadable"})
+        try:
+            status, payload = gateway_intake(body)
+        except Exception as exc:                            # noqa: BLE001
+            note("GATEWAY  intake failed (%s) — the extension path is "
+                 "unaffected" % str(exc)[:100])
+            return self._json(200, {"ok": False, "why": "intake error"})
+        return self._json(status, payload)
+
+    def _gateway_heartbeat(self):
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+        except Exception:                                   # noqa: BLE001
+            body = {}
+        return self._json(200, _gw_heartbeat(body))
+
     def _shadow_read(self):
         """Queue a contextual AI measurement; never return a trading signal."""
         try:
@@ -5380,29 +7436,29 @@ class Handler(BaseHTTPRequestHandler):
         text = str(body.get("text") or "").strip()
         if not text:
             return self._json(200, {"ok": False, "why": "no text"})
-        try:
-            import ai_reader
-        except Exception as e:                              # noqa: BLE001
-            return self._json(200, {"off": True, "why": "ai_reader missing: %s" % e})
-        # WHICH BRAIN READS THE MESSAGE (9/14) — the same question the image
-        # lane answers: any provider key, not "is the Anthropic key saved".
-        # That key has been billing-blocked since 9/13 and this lane logged 242
-        # "no call - ai: HTTP 400" lines on 9/14 while still reporting itself
-        # available. ai_reader picks OpenAI, then Gemini, then Anthropic last.
-        if not ai_reader.signal_available(CFG):
-            return self._json(200, {"off": True})
-        allowed = CFG.get("allowed_symbols", []) or []
-        read = ai_reader.read_signal(text, allowed, CFG)
-        # judge() = validate() that can never raise; see ai_reader.judge.
-        ok, why, cleaned = ai_reader.judge(read, text, allowed)
-        _by = str((read or {}).get("_provider") or "?") if isinstance(read, dict) else "?"
-        _mdl = str((read or {}).get("_model") or "") if isinstance(read, dict) else ""
-        if not ok:
-            note("AI READ  no call — %s" % (why or "")[:80])
-            return self._json(200, {"ok": False, "why": why})
-        canon = ai_reader.canonical(cleaned)
-        note("AI READ  [via %s%s]  '%s'  ->  %s"
-             % (_by, (" " + _mdl) if _mdl else "", text[:50], canon))
+        # WHICH BRAIN READS THE MESSAGE (9/14) — any provider key, not "is
+        # the Anthropic key saved": that key has been billing-blocked since
+        # 9/13 and this lane logged 242 "no call - ai: HTTP 400" lines on
+        # 9/14 while still reporting itself available. ai_reader picks
+        # OpenAI, then Gemini, then Anthropic last. The core is shared with
+        # the gateway intake (12/6) so both paths read with one brain.
+        core = _ai_signal_core(text)
+        if core.get("off"):
+            return self._json(200, {"off": True,
+                                    "why": core.get("why") or ""})
+        read = core.get("raw_read") or core.get("read") or {}
+        _by = str(read.get("_provider") or "?")
+        _mdl = str(read.get("_model") or "")
+        if not core.get("ok"):
+            note("AI READ  no call — %s" % (core.get("why") or "")[:80])
+            return self._json(200, {"ok": False, "why": core.get("why")})
+        canon = core["canonical"]
+        cleaned = core["read"]
+        _cost = read.get("_cost_usd")
+        note("AI READ  [via %s%s%s]  '%s'  ->  %s"
+             % (_by, (" " + _mdl) if _mdl else "",
+                (" $%.4f" % _cost) if _cost is not None else "",
+                text[:50], canon))
         return self._json(200, {"ok": True, "canonical": canon,
                                 "read": cleaned,
                                 "confidence": cleaned.get("confidence", 0)})
@@ -5455,35 +7511,28 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, _prev[1])
         except Exception:                                   # noqa: BLE001
             _h = None
-        try:
-            import ai_reader
-        except Exception as e:                              # noqa: BLE001
-            return self._json(200, {"off": True, "why": "ai_reader missing: %s" % e})
-        # WHICH BRAIN READS THE PICTURE (9/14). Not "is the Anthropic key
-        # saved" any more — that key has been billing-blocked since 9/13 and
-        # every screenshot read on 9/14 died on it. Any vision provider key
-        # answers this now, and ai_reader picks OpenAI, then Gemini, then
-        # Anthropic last.
-        if not ai_reader.image_available(CFG):
-            return self._json(200, {"off": True})
-        allowed = CFG.get("allowed_symbols", []) or []
-        read = ai_reader.read_image(images, caption, allowed, CFG)
-        if not isinstance(read, dict):
-            note("IMG READ no read")
-            return self._json(200, {"ok": False, "why": "no read"})
-        if read.get("_error"):
-            note("IMG READ couldn't read the image (%s)" % read["_error"])
-            tape_read("vision", "screenshot", "", caption or "(image)",
-                      extra="FAILED: " + str(read["_error"])[:70])
-            return self._json(200, {"ok": False, "why": read["_error"]})
-        # The anti-hallucination check runs against the image's OWN words (what
-        # the model transcribed) plus any caption — never an empty string, or a
-        # screenshot read would always fail the "must appear in the text" bar.
-        seen = str(read.get("_seen_text") or "")
-        check_text = (caption + "\n" + seen).strip()
-        # judge() = validate() that can never raise; see ai_reader.judge.
-        ok, why, cleaned = ai_reader.judge(read, check_text, allowed)
-        if not ok:
+        # WHICH BRAIN READS THE PICTURE (9/14): any vision provider key —
+        # ai_reader picks OpenAI, then Gemini, then Anthropic last. The
+        # core (read_image + judge against the image's OWN transcribed
+        # words, never an empty string) is shared with the gateway
+        # intake (12/6); the hash dedupe above and the tape lines below
+        # stay this handler's.
+        core = _ai_image_core(images, caption)
+        if core.get("off"):
+            return self._json(200, {"off": True,
+                                    "why": core.get("why") or ""})
+        read = core.get("raw_read") or core.get("read") or {}
+        seen = str(core.get("seen") or "")
+        if not core.get("ok"):
+            why = core.get("why")
+            if why == "no read":
+                note("IMG READ no read")
+                return self._json(200, {"ok": False, "why": "no read"})
+            if read.get("_error"):
+                note("IMG READ couldn't read the image (%s)" % read["_error"])
+                tape_read("vision", "screenshot", "", caption or "(image)",
+                          extra="FAILED: " + str(read["_error"])[:70])
+                return self._json(200, {"ok": False, "why": read["_error"]})
             note("IMG READ no call — %s" % (why or "")[:80])
             tape_read("vision", "screenshot", "", seen or caption or "(image)",
                       extra=(why or "no call")[:80])
@@ -5491,11 +7540,15 @@ class Handler(BaseHTTPRequestHandler):
             if _h:
                 _IMG_SEEN[_h] = (time.time(), _out)
             return self._json(200, _out)
-        canon = ai_reader.canonical(cleaned)
+        canon = core["canonical"]
+        cleaned = core["read"]
         _by = str(read.get("_provider") or "?")
         _mdl = str(read.get("_model") or "")
-        note("IMG READ  [screenshot via %s%s]  ->  %s   (saw: '%s')"
-             % (_by, (" " + _mdl) if _mdl else "", canon, seen[:60]))
+        _cost = read.get("_cost_usd")
+        note("IMG READ  [screenshot via %s%s%s]  ->  %s   (saw: '%s')"
+             % (_by, (" " + _mdl) if _mdl else "",
+                (" $%.4f" % _cost) if _cost is not None else "",
+                canon, seen[:60]))
         tape_read("vision", "screenshot", "", seen or caption or "(image)",
                   action=str(cleaned.get("action") or ""),
                   symbol=str(cleaned.get("ticker") or cleaned.get("symbol") or ""),
@@ -5514,6 +7567,17 @@ class Handler(BaseHTTPRequestHandler):
         for an update again. Local-only (the server binds 127.0.0.1). Keys, day
         files and logs are gitignored, so the hard reset never touches them.
 
+        M12 (12/6 audit): this used to hard-reset over any uncommitted
+        local edits and re-exec 1.2s later with no dispatch-gate hold, no
+        in-flight check and no compile verification — an order mid-flight
+        at exec time could be sent-but-unbooked, and a local build newer
+        than GitHub could be silently wiped. Now: uncommitted tracked
+        changes refuse the update outright; the new tree is py_compiled
+        before anything restarts (a bad build rolls back to the old
+        HEAD); and the restart goes through the same safe window the
+        code-watch loop uses — dispatch gate held, exposure re-checked
+        under it, deferring to code-watch when something is in flight.
+
         If the pull fails, nothing restarts and the reason goes back to the
         popup. If the pull works but the re-exec somehow doesn't, the new files
         are already on disk, so the next normal restart (START HERE / the 9:25
@@ -5522,6 +7586,19 @@ class Handler(BaseHTTPRequestHandler):
         try:
             old = subprocess.run(["git", "rev-parse", "HEAD"], cwd=HERE,
                                  capture_output=True, text=True, timeout=20)
+            dirty = subprocess.run(
+                ["git", "status", "--porcelain", "--untracked-files=no"],
+                cwd=HERE, capture_output=True, text=True, timeout=30)
+            _dirty_lines = [ln for ln in (dirty.stdout or "").splitlines()
+                            if ln.strip()]
+            if _dirty_lines:
+                return self._json(200, {"ok": False,
+                    "message": "update refused: this PC has %d uncommitted "
+                               "local change(s) (%s) and updating would "
+                               "wipe them. Commit or stash them first, "
+                               "then update."
+                               % (len(_dirty_lines),
+                                  ", ".join(ln[3:] for ln in _dirty_lines[:3]))})
             fetch = subprocess.run(["git", "fetch", "origin", "main"], cwd=HERE,
                                    capture_output=True, text=True, timeout=90)
             if fetch.returncode != 0:
@@ -5549,21 +7626,71 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True,
                 "message": "already on the latest — nothing to update."})
 
-        # Reply FIRST, then restart a beat later so this response reaches the
-        # popup before the process is replaced.
+        # Compile-verify the new tree BEFORE any restart; a build that
+        # doesn't compile rolls back to the old HEAD and nothing moves.
+        try:
+            import py_compile as _pyc
+            _changed = subprocess.run(
+                ["git", "diff", "--name-only",
+                 old.stdout.strip(), new.stdout.strip(), "--", "*.py"],
+                cwd=HERE, capture_output=True, text=True, timeout=30)
+            for _fn in [ln.strip() for ln in (_changed.stdout or "").splitlines()
+                        if ln.strip()]:
+                _pyc.compile(os.path.join(HERE, _fn), doraise=True)
+        except Exception as e:                              # noqa: BLE001
+            try:
+                subprocess.run(["git", "reset", "--hard", old.stdout.strip()],
+                               cwd=HERE, capture_output=True, text=True,
+                               timeout=60)
+            except Exception:                               # noqa: BLE001
+                pass
+            return self._json(200, {"ok": False,
+                "message": "the new build doesn't compile (%s) — rolled "
+                           "back, still on the old version. Nothing "
+                           "restarted." % str(e)[:150]})
+
+        # Reply FIRST, then restart through the code-watch safe window:
+        # hold the dispatch gate so no order can slip into the shutdown
+        # gap, re-check exposure under it, and defer to the code-watch
+        # loop (which restarts at the next safe window on the mtime
+        # change) when something is in flight.
         def _restart():
             time.sleep(1.2)
+            _DISPATCH_GATE.acquire()
             try:
+                try:
+                    _h, _w = (BOOK.restart_exposure()
+                              if BOOK is not None else ([], []))
+                    _armed = bool(_PULLBACK is not None and _PULLBACK._armed)
+                except Exception:                           # noqa: BLE001
+                    _w, _armed = ["?"], True
+                if _w or _armed:
+                    _DISPATCH_GATE.release()
+                    note("SELF-UPDATE new build ready — orders in flight, "
+                         "so the restart waits for the code-watch safe "
+                         "window instead of cutting across them.")
+                    return
+                try:
+                    save_day()
+                except Exception:                           # noqa: BLE001
+                    pass
                 _restart_onto_disk()
             except Exception as e:                          # noqa: BLE001
+                try:
+                    _DISPATCH_GATE.release()
+                except Exception:                           # noqa: BLE001
+                    pass
                 note("self-update: restart failed, staying on old code (%s). "
                      "The new files are on disk for the next START HERE." % e)
         threading.Thread(target=_restart, daemon=True, name="restart").start()
-        note("SELF-UPDATE pulled %s..%s — restarting the bridge"
+        note("SELF-UPDATE pulled %s..%s — compile-checked, restarting "
+             "through the safe window"
              % (old.stdout.strip()[:7], new.stdout.strip()[:7]))
         return self._json(200, {"ok": True,
-            "message": "Update downloaded — restarting the bridge. Give it "
-                       "~10 seconds, then you're on the new version."})
+            "message": "Update downloaded and compile-checked — restarting "
+                       "the bridge now if nothing is in flight, otherwise "
+                       "at the next safe window. Give it ~10 seconds, "
+                       "then you're on the new version."})
 
     def _set_config(self):
         """The futures switch, flipped from the popup. One field, written to
@@ -5587,7 +7714,7 @@ class Handler(BaseHTTPRequestHandler):
             data = {}
         if "ai_provider_keys" in body:
             incoming = body["ai_provider_keys"]
-            providers = {"openai", "gemini", "perplexity"}
+            providers = {"muse", "openai", "gemini", "perplexity"}
             if (not isinstance(incoming, dict) or not incoming
                     or any(k not in providers or not isinstance(v, str)
                            or not v.strip() or len(v) > 4096
@@ -5636,6 +7763,10 @@ class Handler(BaseHTTPRequestHandler):
                 st.pop(_dead, None)     # removed 9/17; an old popup may still send them
             data["strategy"] = st
             CFG["strategy"] = st
+            # M13 (12/6 audit): this branch synced stop_pct but never
+            # called apply_strategy_numbers, so arm/rung changes sent
+            # this way didn't apply until restart. One write path now.
+            apply_strategy_numbers()
             if BOOK is not None:
                 # "enabled" means "the bracket runs at all"; the ratchet is
                 # its only exit.
@@ -5801,12 +7932,23 @@ class Handler(BaseHTTPRequestHandler):
         if "deepgram_key" in body:
             _dk = str(body["deepgram_key"] or "").strip()
             _v = data.setdefault("execution", {}).setdefault("voice", {})
-            _v["deepgram_key"] = _dk
-            CFG.setdefault("execution", {}).setdefault(
-                "voice", {})["deepgram_key"] = _dk
-            EXEC.setdefault("voice", {})["deepgram_key"] = _dk
-            note("VOICE    Deepgram key saved on this PC — the ears are "
-                 "permanent now (survives browser reinstalls)")
+            # NEVER WIPE ON EMPTY (12/6 audit): an empty POST used to erase
+            # the stored key, and no format check existed anywhere — a key
+            # pasted one character short failed silently as "ears stopped".
+            # Shape check only (Deepgram keys are long hex-ish tokens); the
+            # value itself is never logged.
+            if not _dk:
+                note("VOICE    empty Deepgram key POST ignored — stored key kept")
+            elif len(_dk) < 20 or any(ch.isspace() for ch in _dk):
+                note("VOICE    Deepgram key REJECTED: %d chars, doesn't look "
+                     "like a Deepgram key (stored key kept)" % len(_dk))
+            else:
+                _v["deepgram_key"] = _dk
+                CFG.setdefault("execution", {}).setdefault(
+                    "voice", {})["deepgram_key"] = _dk
+                EXEC.setdefault("voice", {})["deepgram_key"] = _dk
+                note("VOICE    Deepgram key saved on this PC — the ears are "
+                     "permanent now (survives browser reinstalls)")
 
         # AI reader — reading intelligence on the misses. The key is a secret,
         # so it lives in settings.json (gitignored, chmod 600), never the
@@ -6044,6 +8186,39 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"ok": True, "known": len(old), "new": added})
 
     def do_POST(self):
+        # F-S4/L4 (12/6 audit): consume the body ONCE, up front, before
+        # any early return can leave bytes unread on a kept-alive
+        # connection. Handlers below keep their `self.rfile.read(n)`
+        # shape — rfile is now a BytesIO over the exact bytes received.
+        # The 16MB ceiling is the image lane's headroom; the order lane
+        # enforces its own tighter cap below.
+        try:
+            _n = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            _n = 0
+        if _n > 16 * 1024 * 1024:
+            self.close_connection = True
+            return self._json(413, {"ok": False,
+                                    "error": "request body too large"})
+        try:
+            _raw = self.rfile.read(_n) if _n > 0 else b""
+        except Exception:                               # noqa: BLE001
+            self.close_connection = True
+            return self._json(400, {"ok": False,
+                                    "error": "unreadable request body"})
+        self._raw_body = _raw
+        import io as _io
+        _orig_rfile = self.rfile
+        self.rfile = _io.BytesIO(_raw)
+        try:
+            return self._do_post_routes()
+        finally:
+            # Restore the socket reader: handle_one_request reads the
+            # NEXT request line from rfile, and a BytesIO at EOF would
+            # close every kept-alive connection after one request.
+            self.rfile = _orig_rfile
+
+    def _do_post_routes(self):
         if not self._authorized():
             return self._json(403, {"ok": False, "error": "bad or missing X-Sniper-Token"})
         if self.path.startswith("/whopalive"):
@@ -6085,6 +8260,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._set_props()
         if self.path.startswith("/update"):
             return self._self_update()
+        if self.path.startswith("/gateway_message"):
+            return self._gateway_message()
+        if self.path.startswith("/gateway_heartbeat"):
+            return self._gateway_heartbeat()
         if self.path.startswith("/shadow-read"):
             return self._shadow_read()
         if self.path.startswith("/readimage"):
@@ -6099,345 +8278,39 @@ class Handler(BaseHTTPRequestHandler):
             note("BLOCKED  the STOP file is here, so nothing goes out")
             return self._reply(423, "the STOP file is in the folder — nothing fires")
 
+        # L4 (12/6 audit): an order is a few hundred bytes of JSON; a
+        # quarter-megabyte ceiling refuses a runaway/malicious body
+        # before it is parsed into an order. The body was already
+        # consumed by the pre-read above, so keep-alive stays clean.
+        if len(getattr(self, "_raw_body", b"") or b"") > 256 * 1024:
+            return self._reply(413, "that order body is too large — "
+                                    "nothing was sent")
         try:
             n = int(self.headers.get("Content-Length", 0))
             order = json.loads(self.rfile.read(n) or b"{}")
         except Exception:
             return self._reply(400, "that wasn't a readable order")
 
-        sym = str(order.get("symbol", "")).upper()
-        if not sym:
-            return self._reply(400, "no symbol in that order")
-        # ENTRIES ONLY (9/3, his word: "we only follow entries and let our
-        # ratchet do its thing. Remove anything we have on trims and close").
-        # A room's TRIM / CLOSE / STOPMOVE never sells here — the ratchet's
-        # stop at the broker is the only exit. The extension has the same
-        # gate; this copy is the backstop for a stale extension or any other
-        # poster. The bridge's OWN exits carry a "source" (pullback stock
-        # stop, underlying hard stop) and never touch do_POST, so they are
-        # untouched. 9/3 10:35: Ari trimmed WMT 108C, the bot's 1-lot sold
-        # out while he stayed in — that is the line this closes. Written to
-        # trades.log WITH the room's text, so the next "why did it exit?"
-        # has its answer. settings.json execution.exit_policy:"full" is
-        # the one-line way back to obeying room exits.
-        # 9/3 11:45 autopilot: the extension stamps EVERY order
-        # source:"discord-extension", so `not order.get("source")` never
-        # matched and this backstop was dead — the 11:00 "CLOSE NVDA" walked
-        # straight past it to the strike/expiry check. Only the bridge's OWN
-        # exit sources are exempt; a room poster of any name is gated.
-        if order.get("action") in ("TRIM", "CLOSE", "STOPMOVE") \
-                and str(order.get("source") or "") not in ("pullback", "under-stop"):
-            _xp = str((EXEC.get("exit_policy") or CFG.get("exit_policy")
-                       or "entries_only")).lower()
-            if _xp != "full":
-                note("EXIT-IGNORED %s %s — entries only: the ratchet owns "
-                     "the exit (%s said: %s)"
-                     % (order.get("action"), sym,
-                        str(order.get("trader") or "the room")[:30],
-                        str(order.get("raw") or "")[:100].replace("\n", " ")))
-                return self._reply(400,
-                    "entries only — %s's %s on %s was noted, not traded; the "
-                    "ratchet stop is the exit" %
-                    (str(order.get("trader") or "the room")[:30],
-                     str(order.get("action")).lower(), sym))
-        # "BTO MNQ1 29115 quickie" — that room writes the CONTRACT COUNT onto
-        # the root, so the symbol lands here as "MNQ1": not a futures root, not
-        # a real ticker either, so it matched no gate below and the call was
-        # dropped without a single line in trades.log (8/18 22:42 and 8/25
-        # 21:38, both silent). Same shape as the bare-futures-exit and
-        # micros-only fixes further down: a known root with a small count (or a
-        # TradingView "!") stuck on the end IS that root. Only ever rewrites a
-        # symbol that is NOT already a root, so ES/NQ/NG/SI are untouched.
-        if sym not in FUT_MULT:
-            _bare = sym.rstrip("!")
-            _root = _bare.rstrip("0123456789")
-            if (_root != _bare and _root in FUT_MULT
-                    and len(_bare) - len(_root) <= 2):
-                note("FUTURES  %s -> %s (that's the contract count stuck on "
-                     "the root, not a ticker)" % (sym, _root))
-                sym = _root
-                order["symbol"] = sym
-        # No ticker is ever blocked — the allowed-list filter is deleted, on
-        # his word: "no filters wanted." The one check left isn't a filter:
-        # a futures root has to be in the multiplier table, because without
-        # its multiplier the money math would be fiction.
-        if order.get("kind") == "future" and sym not in FUT_MULT:
-            note("BLOCKED  %s isn't a futures contract I know the "
-                 "multiplier for" % sym)
-            return self._reply(403, "%s isn't a futures product I know — "
-                                    "not sent" % sym)
-
-        cap = (HARD_MAX_SELL_QTY
-               if order.get("action") in ("CLOSE", "TRIM")
-               else (HARD_MAX_QTY if order.get("live") else HARD_MAX_QTY_DRY))
-        try:
-            qty = max(1, min(int(order.get("qty") or 1), cap))
-        except (TypeError, ValueError):
-            qty = 1
-        order["qty"] = qty
-
-        # A broker needs the exact contract. The room's "all out of AMD" doesn't
-        # have one, so the extension fills it in from what you're holding — if
-        # it arrives here empty, something upstream lost track and the right
-        # answer is to send nothing.
-        # "in SPY 747C @ 3.00" — a real entry with no date on it. The room's own
-        # rules message says contracts are weekly unless they spell out 0DTE or
-        # a date, so the date isn't missing, it's implied. Filled in here rather
-        # than in the parser so there's exactly one copy of the calendar, and
-        # only ever for an entry that already named a strike — a close still
-        # gets its contract from the position you're holding, never from a
-        # guess. Set assume_weekly_expiry to false in settings.json to turn this
-        # off and have those calls refused instead.
-        # READ THE CLUES BEFORE GUESSING (9/7). The old code jumped straight
-        # to "this week's Friday" for anything with no date. Looking at the
-        # 27 real dateless alerts in the journal, **26 of them contained a
-        # clue the caller actually gave** and the blanket Friday overrode it:
-        #
-        #   "SPCX | $143 C 4.75 MAY SWING"   -> Friday. Wrong by MONTHS.
-        #   "TSLA | $352.5 C 7.36 NEXT WEK"  -> Friday. Wrong by a WEEK.
-        #
-        # The parser already reads 0dte / 4dte / an OSI symbol / futures.
-        # These two it does not, so they are read here from the raw message.
-        # This is context, not guessing: the caller said it, we just were
-        # not listening.
-        if (order.get("action") in ("OPEN", "ADD") and order.get("strike")
-                and not order.get("expiry")):
-            _got = _expiry_from_clues(order)
-            if _got:
-                order["expiry"], _why = _got
-                note("no explicit date, but the call said %s -> %s"
-                     % (_why, order["expiry"]))
-                order["_expiry_guessed"] = True
-
-        # NOTHING IN THE MESSAGE — so ASK THE LISTING, don't assume it.
-        #
-        # The rule is one line (G, 9/10): "if it doesn't have a date, it
-        # defaults to zero DTE." What the old code did instead was split by
-        # ticker — same-day for a short hard-coded list of ETFs and indices,
-        # "a single stock has FRIDAY WEEKLIES ONLY" for everything else — and
-        # that second half was simply stale. 9/14 proved it twice inside two
-        # minutes: the dateless TSLA 357.5c the room priced at $1.42 (that
-        # day's 0DTE) was bought as the 9/18 weekly at $7.40, and the very
-        # next entry was an NVDA 210P expiring WEDNESDAY 9/16 — a midweek
-        # expiry on a single stock, which the assumption said cannot exist.
-        #
-        # So nothing is assumed now. One batched snapshot call asks Webull
-        # which of the plausible dates it actually lists for this exact
-        # contract; today wins if today is listed, otherwise the nearest date
-        # that is. The static table is kept for one job only — the answer when
-        # that lookup cannot answer — and the log says when it was used.
-        if (order.get("action") in ("OPEN", "ADD") and order.get("strike")
-                and not order.get("expiry")
-                and EXEC.get("assume_weekly_expiry", True)):
-            try:
-                _exp, _why, _asks = _dateless_expiry(sym, order)
-            except Exception:                           # noqa: BLE001
-                _exp = _why = None
-                _asks = {}
-            if _exp:
-                order["expiry"] = _exp
-                note("EXPIRY   %s %s%s had no date — using %s: %s"
-                     % (sym, order.get("strike"),
-                        str(order.get("side") or "")[:1].upper(), _exp, _why))
-                # And the caller's own premium is the check on that answer.
-                order["_expiry_guessed"] = True
-                if _asks:
-                    order["_expiry_verified"] = True
-                _bad = _price_sanity(sym, order, _asks)
-                if _bad:
-                    note(_bad)
-                    return self._reply(403, _bad)
-
-        # AND THE CONTRACT ITSELF HAS TO EXIST (9/15). Everything above settles
-        # WHICH date; this asks the broker whether that date is real. It is the
-        # same question the dateless path already asks, now asked of the dates
-        # the caller typed out too — see _verify_listed for why a table of
-        # which names have Mon/Wed expirations cannot be trusted to stay true.
-        _nope = _verify_listed(sym, order)
-        if _nope:
-            note(_nope)
-            return self._reply(403, _nope)
-
-        # IS THAT A TICKER, OR A WORD FROM THE MESSAGE? (9/8)
-        # The reader treats a capitalised word in front of a strike as a
-        # ticker. Almost always right; occasionally catastrophic:
-        #   "...then can go with 773c."          -> OPEN WITH 773C, at market
-        #   "| EXIT ALERT Ticker: NBIS Stopped"  -> CLOSE EXIT (real one: NBIS)
-        # Blocking words one at a time never converges — blocking VERY moved
-        # the misread to GREEN, and "PROFITS FROM JUNE" produced ticker JUNE.
-        # So: extension/optionable.txt, 6,337 option roots pulled from the
-        # broker's own universe. If they do not list options on it, we do not
-        # send it. Checked against every symbol our alerts have ever produced:
-        # the 33 it blocks are all words or delisted small caps, zero real
-        # alerts. Fails OPEN and says so if the file is missing or short — a
-        # data file that failed to load must never become a silent trading halt.
-        # Rebuild: python3 refresh_optionable.py
-        try:
-            import symbols as _syms
-            _sok, _swhy = _syms.check(sym)
-            if not _sok:
-                note("NOT-A-TICKER %s — %s (%s said: %s)"
-                     % (sym, _swhy,
-                        str(order.get("trader") or "the room")[:30],
-                        str(order.get("raw") or "")[:90].replace("\n", " ")))
-                return self._reply(400, _swhy)
-        except Exception:
-            pass          # the guard itself must never stop a trade
-
-        # NO DATE, NO TRADE (9/7). G's rule: nothing assumed, nothing guessed
-        # — every number the machine acts on has to be real, polled or pulled.
-        # The weekly-expiry fill-in above is the one place a GUESS reached a
-        # real order: it fired 75 times and 18 of those became live trades.
-        # With `assume_weekly_expiry` off it no longer fires, and this says so
-        # in one clear sentence instead of letting the order die further down
-        # with an unreadable broker error. Refusing costs a missed trade;
-        # guessing buys a contract nobody named. Turn it back on in
-        # settings.json (execution.assume_weekly_expiry = true) if a room's
-        # rules genuinely make the date implied.
-        if (order.get("action") in ("OPEN", "ADD")
-                and (order.get("kind") or "option") == "option"
-                and order.get("strike") and not order.get("expiry")):
-            _nd = ("%s %s%s has NO EXPIRY in the call and guessing one is off "
-                   "— nothing was sent. Post the date, or set "
-                   "execution.assume_weekly_expiry back to true."
-                   % (sym, order.get("strike"), order.get("side") or ""))
-            note("NO-DATE  " + _nd)
-            # This is do_POST, an HTTP handler — it answers with self._reply,
-            # not a (ok, msg) tuple. Returning a bare tuple here would leave
-            # the extension with NO RESPONSE on a refused order, which looks
-            # to it exactly like a dead bridge and triggers a retry. 403 is
-            # the same shape the futures-multiplier refusal above uses.
-            return self._reply(403, _nd)
-
-        # A bare futures exit ("close MGC") reaches here without its kind tag —
-        # the reader marks entries, not one-word exits — and the option gate
-        # below then demanded a strike/expiry a future never has. That block
-        # stranded a NAKED NinjaTrader MGC long on 8/21 (and MES/NFLX/MGC
-        # closes before it). A known futures root with no strike IS a future.
-        if not order.get("kind") and order.get("strike") is None \
-                and str(order.get("symbol") or "").upper() in (
-                    "ES", "NQ", "MES", "MNQ", "YM", "MYM", "RTY", "M2K",
-                    "CL", "MCL", "GC", "MGC"):
-            order["kind"] = "future"
-        # MICROS ONLY, ALWAYS (his rule, 8/23): a room's "NQ" or "ES" is
-        # executed as the micro — MNQ, MES — on every leg (Webull, Topstep,
-        # NinjaTrader) and for every action. Full-size NQ is $20/pt against
-        # the micro's $2; one unmapped symbol would be a 10x position.
-        if order.get("kind") == "future":
-            _MICRO = {"NQ": "MNQ", "ES": "MES", "YM": "MYM", "RTY": "M2K",
-                      "GC": "MGC", "CL": "MCL"}
-            _fs = str(order.get("symbol") or "").upper()
-            if _fs in _MICRO:
-                order["symbol"] = _MICRO[_fs]
-                note("FUTURES  %s -> %s (micros only, always)"
-                     % (_fs, order["symbol"]))
-
-        # A micro and its full-size root are ONE position. Stormzy's "ALL OUT
-        # ES" (8/21 11:36) arrived on a live MES long, found no "ES" in the
-        # book, and webull_futures answered "you're not in ES" without writing
-        # a single line — a SILENT drop, and the position stayed open. The
-        # extension rewrites this too; the same rule lives here so a stale
-        # extension can never lose an exit. Deliberately narrow: exits only,
-        # no strike, and only when the book holds the micro and NOT the plain
-        # root — so an equity sharing a futures root (CL, SI, GC) is never
-        # touched. Rewrites the SYMBOL, not just the key: webull_futures picks
-        # its contract off order["symbol"], so a key-only fix would have sold
-        # a full-size ES against a micro long.
-        if order.get("action") in ("CLOSE", "TRIM") \
-                and order.get("strike") is None and BOOK is not None:
-            _sib = FUT_MICRO_OF.get(sym)
-            try:
-                _need = bool(_sib) and not BOOK.find_by_symbol(sym) \
-                    and bool(BOOK.find_by_symbol(_sib))
-            except Exception:                           # noqa: BLE001
-                _need = False
-            if _need:
-                note("FUTURES  %s exit routed to your %s position — the micro "
-                     "and its full-size root are one trade" % (sym, _sib))
-                order["symbol"] = _sib
-                order["kind"] = "future"
-                sym = _sib
-
-        if order.get("live") and order.get("action") != "TRIM" \
-                and order.get("kind") != "future" \
-                and not (order.get("strike") and order.get("expiry")):
-            # 8/24: Bullwinkle's bare "OUT NVDA 4.25" landed here and got
-            # BLOCKED while both accounts sat in his NVDA 207.5C — the book
-            # KNEW the contract; the gate never asked it. A bare exit now
-            # resolves against the book: the trader's own position in that
-            # ticker first, else the only position in it. Two different
-            # contracts held with no owner match still block — guessing which
-            # to sell is worse than asking.
-            _cands = []
-            if BOOK is not None:
-                try:
-                    # rooms=True: his hand trades are not candidates (9/2)
-                    _cands = [(k, BOOK.info(k))
-                              for k in BOOK.find_by_symbol(sym, rooms=True)]
-                    _cands = [(k, p) for k, p in _cands if p]
-                    _who = str(order.get("trader") or "").strip().lower()
-                    if _who and len(_cands) > 1:
-                        _own = [(k, p) for k, p in _cands
-                                if _who in str(p.get("who") or k).lower()]
-                        if _own:
-                            _cands = _own
-                except Exception:                       # noqa: BLE001
-                    _cands = []
-            if len(_cands) == 1:
-                _k, _p = _cands[0]
-                order["strike"] = _p.get("strike")
-                order["expiry"] = _p.get("expiry")
-                if not order.get("side"):
-                    order["side"] = _p.get("side")
-                note("RESOLVED %s %s — bare exit matched to your held %s %s%s "
-                     "%s" % (order.get("action"), sym, sym,
-                             order.get("strike"),
-                             "C" if str(order.get("side") or "").upper().startswith("CALL") else "P",
-                             order.get("expiry") or ""))
-            else:
-                note("BLOCKED  %s %s arrived with no strike/expiry%s" %
-                     (order.get("action"), sym,
-                      " (you hold %d different %s contracts — say which)"
-                      % (len(_cands), sym) if len(_cands) > 1 else ""))
-                return self._reply(400,
-                    "that order didn't say which contract (no strike or expiry), so "
-                    "nothing was sent. Close it in the Webull app if you're in it.")
-
-        # An expiry in the recent past is never a real call — it's a stale
-        # repost, a scrape of an old message, or a typo. On Aug 3 a July 31
-        # contract got bought three days dead in the dry run. Recent-past
-        # only: "1/15" posted in August correctly means NEXT January (the
-        # rooms trade LEAPs), so a date more than 60 days gone rolls forward
-        # instead of refusing. One copy of this calendar, here, so every
-        # source that can reach the bridge — extension, replay, anything —
-        # goes through it in dry run and real alike.
-        if order.get("action") in ("OPEN", "ADD") and order.get("expiry") \
-                and order.get("kind") != "future":
-            stale = _expiry_recently_past(order.get("expiry"))
-            if stale:
-                note("BLOCKED  %s %s %s — expiry %s already passed (%s)" %
-                     (order.get("action"), sym, order.get("strike"),
-                      order.get("expiry"), stale))
-            if stale:
-                return self._reply(400,
-                    "that contract's expiry (%s) %s — an expired option can't "
-                    "be opened, so nothing was sent. If this was a fresh call, "
-                    "the date was a typo; take it by hand if you mean it."
-                    % (order.get("expiry"), stale))
-
-        # THE EDIT CHECK, LAST (9/14). It runs here and not earlier because
-        # the contract is only final now: the dateless-expiry lookup, the
-        # micros rewrite and the bare-exit resolver have all had their say, so
-        # "did the caller change the contract?" is asked of the same fields the
-        # broker is about to be given.
-        _revision_check(order)
-        ok, msg = place(order)
-        if ok and order.get("action") == "OPEN":
-            try:
-                _REVISIONS.record(order, tkey(order))
-            except Exception:                           # noqa: BLE001
-                pass
-        self._reply(200 if ok else 502, msg)
+        # CROSS-PATH DEDUP (12/6, gateway trial): this order's message id
+        # claims its slot in the one registry both ingestion paths share.
+        # While the gateway is healthy it usually claims first and this
+        # post is the duplicate; if the gateway dies, these posts simply
+        # start winning again. Voice orders carry no message id and are
+        # outside the registry (see _gw_extension_claim).
+        _gw_won, _gw_arrived = _gw_extension_claim(order)
+        if not _gw_won:
+            _gw_record_arrival(order.get("message_id"), "extension",
+                               order.get("alert_at"), _gw_arrived,
+                               "create", "duplicate",
+                               room=order.get("room"))
+            return self._reply(200, "duplicate — the gateway path already "
+                               "placed this call; not sent twice")
+        _gw_status, _gw_msg = process_order(order)
+        _gw_record_arrival(order.get("message_id"), "extension",
+                           order.get("alert_at"), _gw_arrived, "create",
+                           "fired" if _gw_status == 200 else "refused",
+                           room=order.get("room"))
+        self._reply(_gw_status, _gw_msg)
 
     def log_message(self, *a):
         pass    # the default logger prints a line per request; note() is enough
@@ -6864,6 +8737,7 @@ def main():
     # a room's "all out" can actually flatten it. Runs once now and every 20s.
     _REARM_DAY = [""]
     _REARM_AT = [0.0]
+    _EXTRA_RETRY_AT = [0.0]
 
     def _reconcile_loop():
         while True:
@@ -6916,13 +8790,8 @@ def main():
                          if a.get("enabled", True) and a.get("app_key")]
                 _livec = {x["name"] for x in WB_EXTRA}
                 if any(n not in _livec for n in _cfgd):
-                    global _EXTRA_RETRY_AT
-                    try:
-                        _last = _EXTRA_RETRY_AT
-                    except NameError:
-                        _last = 0
-                    if time.time() - _last > 300:
-                        _EXTRA_RETRY_AT = time.time()
+                    if time.time() - _EXTRA_RETRY_AT[0] > 300:
+                        _EXTRA_RETRY_AT[0] = time.time()
                         note("ACCT     retrying the un-connected account(s) "
                              "— rate limits cool off")
                         _connect_extras()
@@ -7260,6 +9129,11 @@ def main():
             except Exception:                           # noqa: BLE001
                 time.sleep(5)
     threading.Thread(target=_postcheck_loop, daemon=True, name="postcheck_loop").start()
+
+    # GATEWAY TRIAL (12/6): names the failover in trades.log when the
+    # gateway reader goes silent during market hours. Inert while
+    # gateway_reader.enabled is false.
+    _gw_start_failover_watch()
 
     # WHOP API READER removed 9/8 — it never fed (queried Whop with exp_ experience ids at guessed /v1/messages paths that 404). Whop now reads ONLY through the browser tab (whop.js), like Discord.
 
