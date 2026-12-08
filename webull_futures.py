@@ -534,7 +534,15 @@ def _detail_row(api, account, cid):
     except Exception:                                       # noqa: BLE001
         return None
     rows = data.get("orders") if isinstance(data, dict) else None
-    row = rows[0] if isinstance(rows, list) and len(rows) == 1 else data
+    if isinstance(rows, list) and rows:
+        # A just-placed order's detail can briefly carry more than one
+        # row; the exact order is the one whose client id matches —
+        # never guess from position in the list.
+        for r in rows:
+            if isinstance(r, dict) and str(r.get("client_order_id")) == str(cid):
+                return r
+        return rows[0] if len(rows) == 1 and isinstance(rows[0], dict) else None
+    row = data
     return row if isinstance(row, dict) else None
 
 
@@ -609,6 +617,21 @@ def confirmed_entry_fill(wb, entry_cid, contract, side, wait_s=20.0,
         time.sleep(float(poll_s))
 
 
+def _same_price(a, b):
+    """Numeric price equality across string formats ('7234.50' == '7234.5').
+
+    Proven live 2026-12-08: the broker echoes stop prices with trailing
+    zeros the payload strips, so a string compare refused a working stop
+    at a half-point price. Prices are tick-aligned (0.5 here), so exact
+    float equality after parsing is safe at these magnitudes; anything
+    unparseable is not the same price.
+    """
+    try:
+        return float(a) == float(b)
+    except (TypeError, ValueError):
+        return False
+
+
 def protective_stop_status(wb, payload, allow_market=False):
     """The exact order's broker status, or a refusal; never guess from a list."""
     return protective_stop_detail(wb, payload, allow_market=allow_market)[0]
@@ -623,23 +646,52 @@ def protective_stop_detail(wb, payload, allow_market=False):
     account, api = _stop_api(wb)
     cid = payload['client_order_id']
     try:
-        row = _detail_row(api, account, cid)
-        if row is None:
-            raise ValueError('detail unavailable')
-        otype = str(row.get('order_type') or '')
-        if (str(row.get('client_order_id')) != cid
-                or str(row.get('symbol')) != payload['symbol']
-                or str(row.get('side')) != payload['side']
-                or otype not in (('STOP_LOSS', 'MARKET') if allow_market else ('STOP_LOSS',))
-                or (otype == 'STOP_LOSS'
-                    and str(row.get('stop_price')) != payload['stop_price'])
-                or str(row.get('quantity')) != payload['quantity']):
-            raise ValueError('detail does not match the protective stop')
-        status = str(row.get('status') or '').upper()
-        px = _row_num(row, "avg_fill_price", "avgFillPrice",
-                      "filled_avg_price", "average_price", "avg_price",
-                      "filled_price", "price")
-        return status, px
+        import time
+        # A just-placed order's detail can lag or flake a beat behind the
+        # place response (observed live 2026-12-08: the submit check
+        # passed and the immediate re-read refused the same working
+        # stop). Retry the READ+match only — never the submit — with
+        # spacing that respects the Order Detail rate limit.
+        last_exc = None
+        for attempt in range(9):
+            if attempt:
+                time.sleep(3.0)
+            try:
+                row = _detail_row(api, account, cid)
+                if row is None:
+                    raise ValueError('detail unavailable')
+                otype = str(row.get('order_type') or '')
+                # The live detail row names the size total_quantity
+                # (proven against the real broker 2026-12-08: a working
+                # stop read back with no 'quantity' key at all, and this
+                # match refused a stop that was in fact working). Accept
+                # either key; the value must still be exactly the
+                # payload's one lot.
+                qty = row.get('quantity')
+                if qty is None:
+                    qty = row.get('total_quantity')
+                if (str(row.get('client_order_id')) != cid
+                        or str(row.get('symbol')) != payload['symbol']
+                        or str(row.get('side')) != payload['side']
+                        or otype not in (('STOP_LOSS', 'MARKET') if allow_market else ('STOP_LOSS',))
+                        or (otype == 'STOP_LOSS'
+                            and not _same_price(row.get('stop_price'),
+                                                payload['stop_price']))
+                        or str(qty) != payload['quantity']):
+                    raise ValueError(
+                        'detail does not match the protective stop '
+                        '(cid=%r symbol=%r side=%r type=%r stop=%r qty=%r)'
+                        % (row.get('client_order_id'), row.get('symbol'),
+                           row.get('side'), otype, row.get('stop_price'),
+                           qty))
+                status = str(row.get('status') or '').upper()
+                px = _row_num(row, "avg_fill_price", "avgFillPrice",
+                              "filled_avg_price", "average_price", "avg_price",
+                              "filled_price", "price")
+                return status, px
+            except ValueError as exc:
+                last_exc = exc
+        raise last_exc
     except FuturesRefused:
         raise
     except Exception as exc:

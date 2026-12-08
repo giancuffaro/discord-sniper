@@ -588,7 +588,9 @@ def run_live(client, account, api, root, contract, proof):
     try:
         status = futures.protective_stop_status(client, payload)
     except futures.FuturesRefused as e:
-        proof.step("stop_verified", False, str(e)[:200])
+        cause = e.__cause__
+        detail = str(e)[:120] + (" | cause: %s" % str(cause)[:160] if cause else "")
+        proof.step("stop_verified", False, detail)
         loud("YOU ARE LONG 1 %s AND THE STOP DID NOT VERIFY" % contract, [
             str(e)[:160],
             "",
