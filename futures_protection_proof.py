@@ -10,9 +10,10 @@ webull_futures.py is built and unit-tested against a fake broker. What was
 never done is the only thing that matters: running the loop against the REAL
 broker once and looking at what it answered.
 
-This is that run. He trades BOTH micros — MES (micro S&P, $5 a point) and MNQ
-(micro Nasdaq, $2 a point) — so each one is proven on its own real contract,
-ONE at a time, and verified at the broker after every single step:
+This is that run. He trades BOTH nanos — NES (E-nano S&P, $0.50 a point)
+and NNQ (E-nano Nasdaq, $0.20 a point) — so each one is proven on its own
+real contract, ONE at a time, and verified at the broker after every
+single step:
 
     buy 1 contract at market  ->  fill confirmed by a broker READ (never assumed)
     ->  GTC STOP_LOSS placed under the fill  ->  re-read and matched EXACTLY
@@ -37,8 +38,8 @@ symbol after a failure on the first.
 HOW G RUNS IT
     PROVE FUTURES STOPS.bat                       the dry run: preflight + both plans
     python futures_protection_proof.py            the same dry run from a terminal
-    python futures_protection_proof.py --symbol MES --live    sends, after he types YES
-    python futures_protection_proof.py --symbol MNQ --live    the other micro
+    python futures_protection_proof.py --symbol NES --live    sends, after he types YES
+    python futures_protection_proof.py --symbol NNQ --live    the other nano
     --symbol all does both in sequence, each with its own typed YES.
 
 Dry run is the DEFAULT. Sending needs BOTH --live and the typed YES. Nothing
@@ -70,11 +71,17 @@ import webull_futures as futures                              # noqa: E402
 # The two micros and what they cost per point are NOT redefined here: they come
 # from webull_futures.FUT_SPECS, the one place the trading path reads them from
 # (and the same numbers bridge.FUT_MULT prices the day with).
-SYMBOLS = tuple(sorted(futures.FUT_SPECS))     # ("MES", "MNQ")
-STOP_POINTS = 10.0            # the same 10 points on both: $50 MES, $20 MNQ
-SPREAD_TICKS = 1              # a normal micro market is one tick wide
-COMMISSION_PER_SIDE = 1.25    # Webull micro futures, per contract per side
-MIN_FUTURES_BP = 500.0        # refuse below this: day margin plus room to be wrong
+SYMBOLS = tuple(sorted(futures.FUT_TRADED))   # ("NES", "NNQ")
+STOP_POINTS = 10.0            # the same 10 points on both: $5 NES, $2 NNQ
+SPREAD_TICKS = 1              # a normal nano market is one tick wide
+COMMISSION_PER_SIDE = 1.25    # Webull futures, per contract per side (estimate)
+# Refuse below this buying power, per symbol: Webull's overnight INITIAL
+# margin for the nano (NES $280.50, NNQ $467.50, checked 2026-12-07) plus
+# ~$30 of room to be wrong, so even a failed exit leaves the position
+# margined overnight. Day margin (09:00-16:15 ET) is far lower ($28/$23);
+# the gate deliberately does not rely on it.
+MIN_BP_BY_SYMBOL = {"NES": 310.0, "NNQ": 495.0}
+MIN_FUTURES_BP = 500.0        # fallback for any other symbol
 FILL_WAIT_S = 60.0            # how long a market order gets to come back FILLED
 FLAT_WAIT_S = 60.0
 POLL_S = 2.5                  # Order Detail is 2 per 2s — stay under it
@@ -344,12 +351,13 @@ def preflight(want_live, root):
         return False, client, None, None, None, (notes, bad)
 
     bp = client.futures_buying_power()
+    min_bp = MIN_BP_BY_SYMBOL.get(root, MIN_FUTURES_BP)
     if bp is None:
         bad.append("Webull would not say what the futures account's buying "
                    "power is — a number this run depends on cannot be guessed")
-    elif float(bp) < MIN_FUTURES_BP:
+    elif float(bp) < min_bp:
         bad.append("futures buying power is $%.2f, under the $%.0f this run "
-                   "requires" % (float(bp), MIN_FUTURES_BP))
+                   "requires" % (float(bp), min_bp))
     else:
         notes.append("futures buying power $%.2f" % float(bp))
 
@@ -769,10 +777,10 @@ def prove(root, live):
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Prove the Webull futures fill -> stop -> verify -> cancel "
-                    "loop on one real micro contract, per symbol (MES, MNQ).")
+                    "loop on one real nano contract, per symbol (NES, NNQ).")
     ap.add_argument("--symbol", default="all", type=str.upper,
                     choices=list(SYMBOLS) + ["ALL"],
-                    help="which micro to prove: MES, MNQ, or all (both in "
+                    help="which nano to prove: NES, NNQ, or all (both in "
                          "sequence, each with its own typed YES). Default all.")
     ap.add_argument("--live", action="store_true",
                     help="actually send the orders (G only, and he still has "

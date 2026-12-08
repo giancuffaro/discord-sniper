@@ -135,10 +135,12 @@ class TheTwoMicros(unittest.TestCase):
             self.assertEqual(spec['point_value'], bridge.FUT_MULT[sym],
                              '%s point value disagrees with bridge.FUT_MULT' % sym)
 
-    def test_a_full_size_root_is_judged_on_the_micro_it_would_buy(self):
-        self.assertEqual(futures.proof_symbol('ES'), 'MES')
-        self.assertEqual(futures.proof_symbol('NQ'), 'MNQ')
-        self.assertEqual(futures.proof_symbol('mnq'), 'MNQ')
+    def test_a_full_size_root_is_judged_on_the_nano_it_would_buy(self):
+        # Nanos only (2026-12-07): ES/NQ calls are judged on NES/NNQ.
+        self.assertEqual(futures.proof_symbol('ES'), 'NES')
+        self.assertEqual(futures.proof_symbol('NQ'), 'NNQ')
+        self.assertEqual(futures.proof_symbol('nnq'), 'NNQ')
+        self.assertEqual(futures.FUT_TRADED, ('NES', 'NNQ'))
         self.assertIsNone(futures.proof_symbol('MGC'))
         self.assertIsNone(futures.proof_symbol(''))
 
@@ -265,32 +267,32 @@ class TheEntryGate(unittest.TestCase):
         self.assertIn('it has MES', why)
         self.assertIn('--symbol MNQ --live', why)
 
-    def test_a_full_size_call_is_gated_on_its_micro_and_the_reason_says_so(self):
-        self._write('MES')
+    def test_a_full_size_call_is_gated_on_its_nano_and_the_reason_says_so(self):
+        self._write('NES')
         ok, why = self._state('ES')
         self.assertTrue(ok)
-        self.assertIn('trades as MES here', why)
+        self.assertIn('trades as NES here', why)
         ok, why = self._state('NQ')
         self.assertFalse(ok)
-        self.assertIn('an NQ call trades as MNQ here', why)
-        self.assertIn('records no MNQ proof', why)
+        self.assertIn('an NQ call trades as NNQ here', why)
+        self.assertIn('records no NNQ proof', why)
 
     def test_a_symbol_the_loop_was_never_proven_on_is_refused(self):
-        self._write('MES', 'MNQ')
+        self._write('NES', 'NNQ')
         ok, why = self._state('MGC')
         self.assertFalse(ok)
-        self.assertIn('not one of the two micros', why)
+        self.assertIn('not one of the two', why)
 
-    def test_the_summary_line_is_true_only_when_both_micros_are_proven(self):
-        self._write('MES')
+    def test_the_summary_line_is_true_only_when_both_nanos_are_proven(self):
+        self._write('NES')
         ready, why = futures.protection_proof_summary(self.proof, self.module)
         self.assertFalse(ready)
-        self.assertIn('MNQ', why)
-        self._write('MES', 'MNQ')
+        self.assertIn('NNQ', why)
+        self._write('NES', 'NNQ')
         ready, why = futures.protection_proof_summary(self.proof, self.module)
         self.assertTrue(ready)
-        self.assertIn('MES', why)
-        self.assertIn('MNQ', why)
+        self.assertIn('NES', why)
+        self.assertIn('NNQ', why)
 
     def test_an_open_is_refused_for_the_unproven_micro_by_name(self):
         """The whole path: execute() reading the real gate, with the repo's

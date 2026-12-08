@@ -236,8 +236,8 @@ DRY_FUT_TRIM_QTY = 1
 
 # What one point of price movement is worth, per contract. THIS is the number
 # that makes futures money real: get it wrong and the whole day is off by 5x.
-FUT_MULT = {"NQ": 20.0, "MNQ": 2.0, "ES": 50.0, "MES": 5.0,
-            "YM": 5.0, "MYM": 0.5, "RTY": 50.0, "M2K": 5.0,
+FUT_MULT = {"NQ": 20.0, "MNQ": 2.0, "NNQ": 0.2, "ES": 50.0, "MES": 5.0,
+            "NES": 0.5, "YM": 5.0, "MYM": 0.5, "RTY": 50.0, "M2K": 5.0,
             "CL": 1000.0, "MCL": 100.0, "GC": 100.0, "MGC": 10.0,
             "SI": 5000.0, "SIL": 1000.0, "NG": 10000.0}
 
@@ -248,7 +248,7 @@ def _wf_proof_by_symbol():
         import webull_futures
         return {s: dict(zip(("ready", "reason"),
                             webull_futures.protection_proof_state(s)))
-                for s in sorted(webull_futures.FUT_SPECS)}
+                for s in sorted(webull_futures.FUT_TRADED)}
     except Exception:                                   # noqa: BLE001
         return {}
 
@@ -264,11 +264,14 @@ def _wf_proof():
         return False, "the futures proof could not be read (%s)" % str(e)[:80]
 
 
-# The micro this bridge actually trades when a room calls the full-size root
-# ("when felony mentions NQ and ES, we shoot the diminutive"). Same table the
-# extension uses; kept here so an exit can find the position the entry made.
-FUT_MICRO_OF = {"NQ": "MNQ", "ES": "MES", "YM": "MYM", "RTY": "M2K",
-                "GC": "MGC", "CL": "MCL", "SI": "SIL"}
+# The contract this bridge actually trades when a room calls a bigger root
+# ("when felony mentions NQ and ES, we shoot the diminutive"). Index calls
+# go to the NANOS (Gian, 2026-12-07: NES/NNQ, one tenth the micro). Same
+# table the extension uses; kept here so an exit can find the position the
+# entry made.
+FUT_MICRO_OF = {"NQ": "NNQ", "MNQ": "NNQ", "ES": "NES", "MES": "NES",
+                "YM": "MYM", "RTY": "M2K", "GC": "MGC", "CL": "MCL",
+                "SI": "SIL"}
 
 
 # ---- honest fill + his two tactics -----------------------------------------
@@ -3268,20 +3271,20 @@ def process_order(order):
     # closes before it). A known futures root with no strike IS a future.
     if not order.get("kind") and order.get("strike") is None \
             and str(order.get("symbol") or "").upper() in (
-                "ES", "NQ", "MES", "MNQ", "YM", "MYM", "RTY", "M2K",
-                "CL", "MCL", "GC", "MGC"):
+                "ES", "NQ", "MES", "MNQ", "NES", "NNQ", "YM", "MYM", "RTY",
+                "M2K", "CL", "MCL", "GC", "MGC"):
         order["kind"] = "future"
-    # MICROS ONLY, ALWAYS (his rule, 8/23): a room's "NQ" or "ES" is
-    # executed as the micro — MNQ, MES — on every leg (Webull, Topstep,
-    # NinjaTrader) and for every action. Full-size NQ is $20/pt against
-    # the micro's $2; one unmapped symbol would be a 10x position.
+    # NANOS ONLY, ALWAYS (Gian, 2026-12-07; was micros-only 8/23): a room's
+    # "NQ", "ES", "MNQ" or "MES" is executed as the nano — NNQ, NES — on
+    # every leg and for every action. Full-size NQ is $20/pt against the
+    # nano's $0.20; one unmapped symbol would be a 100x position.
     if order.get("kind") == "future":
-        _MICRO = {"NQ": "MNQ", "ES": "MES", "YM": "MYM", "RTY": "M2K",
-                  "GC": "MGC", "CL": "MCL"}
+        _MICRO = {"NQ": "NNQ", "MNQ": "NNQ", "ES": "NES", "MES": "NES",
+                  "YM": "MYM", "RTY": "M2K", "GC": "MGC", "CL": "MCL"}
         _fs = str(order.get("symbol") or "").upper()
         if _fs in _MICRO:
             order["symbol"] = _MICRO[_fs]
-            note("FUTURES  %s -> %s (micros only, always)"
+            note("FUTURES  %s -> %s (smallest size, always)"
                  % (_fs, order["symbol"]))
 
     # A micro and its full-size root are ONE position. Stormzy's "ALL OUT

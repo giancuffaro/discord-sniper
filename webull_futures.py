@@ -61,36 +61,42 @@ _QUARTERLY = {3, 6, 9, 12}
 # The index futures the rooms actually call. These roll on the quarterly cycle,
 # so a code can be computed for them safely. Anything else (CL, GC, …) has its
 # own cycle and is left to the SDK — guessing there could pick the wrong month.
-_INDEX_ROOTS = {"NQ", "MNQ", "ES", "MES", "RTY", "M2K", "YM", "MYM"}
+_INDEX_ROOTS = {"NQ", "MNQ", "NNQ", "ES", "MES", "NES", "RTY", "M2K", "YM", "MYM"}
 
-# THE TWO MICROS THIS PATH TRADES, and the only two numbers about them that
+# THE PAIR THIS PATH TRADES, and the only two numbers about them that
 # matter here: the tick they price on and what one point pays. ONE place —
 # protective_stop_order() rounds the stop to this tick, the gate below is keyed
 # on these symbols, and futures_protection_proof.py prints its dollar risk from
 # them instead of carrying its own copy. bridge.FUT_MULT holds the same
-# per-point value for every futures product the bridge knows; these two rows
+# per-point value for every futures product the bridge knows; these rows
 # must agree with it, and test_futures_protection.py pins them together so a
 # change to either side fails a test instead of mispricing a trade.
-FUT_SPECS = {"MES": {"tick": 0.25, "point_value": 5.0},
+#
+# NANOS ONLY (Gian, 2026-12-07): the traded pair is NES/NNQ — CME E-nanos,
+# one tenth the micro. NES: $0.50/pt, 0.5-pt tick ($0.25). NNQ: $0.20/pt,
+# 0.5-pt tick ($0.10). MES/MNQ rows stay as specs (positions pricing, tests)
+# but FUT_TRADED is what the gate summary and the proof run judge.
+FUT_SPECS = {"NES": {"tick": 0.5, "point_value": 0.5},
+             "NNQ": {"tick": 0.5, "point_value": 0.2},
+             "MES": {"tick": 0.25, "point_value": 5.0},
              "MNQ": {"tick": 0.25, "point_value": 2.0}}
+FUT_TRADED = ("NES", "NNQ")
 
 
 def proof_symbol(symbol):
-    """The micro whose proof governs this call, or None.
+    """The traded contract whose proof governs this call, or None.
 
-    MICROS ONLY, ALWAYS: the bridge already rewrites a room's ES/NQ to MES/MNQ
-    before this module sees it. The same mapping is derived here — an "M" in
-    front of the full-size root IS the micro — so a call that reaches the gate
-    by any other road is still measured against the contract it would actually
-    buy. Anything that is not one of these two (MGC, MCL, MYM…) answers None:
-    the stop loop has never been proven for it.
+    NANOS ONLY, ALWAYS (Gian, 2026-12-07): the bridge rewrites a room's
+    ES/NQ (and any MES/MNQ) to NES/NNQ before this module sees it. The same
+    mapping is derived here so a call that reaches the gate by any other
+    road is still measured against the contract it would actually buy.
+    Anything else (MGC, MCL, MYM…) answers None: the stop loop has never
+    been proven for it.
     """
     s = str(symbol or "").upper()
     if s in FUT_SPECS:
         return s
-    if "M" + s in FUT_SPECS:
-        return "M" + s
-    return None
+    return {"ES": "NES", "NQ": "NNQ"}.get(s)
 
 
 def _fut_rows(wb, root):
@@ -384,7 +390,7 @@ def _place(wb, contract, side, qty, limit=None, client_order_id=None):
 # Index futures trade on a clean 25-point grid, so snap the entry there: an
 # alert "Short NQ @ 29723" becomes 29725. ONLY the index symbols - snapping oil
 # (70) or gas (3.4) to 25 would send a wildly wrong price, so those pass through.
-FUT_ROUND25 = {"NQ", "MNQ", "ES", "MES", "YM", "MYM", "RTY", "M2K"}
+FUT_ROUND25 = {"NQ", "MNQ", "NNQ", "ES", "MES", "NES", "YM", "MYM", "RTY", "M2K"}
 
 
 # His rule, 8/12, confirmed: snap the entry to the next 25 IN YOUR FAVOUR, not
@@ -1112,13 +1118,13 @@ def protection_proof_state(symbol, proof_path=None, module_path=None):
     asked = str(symbol or "").upper()
     sym = proof_symbol(asked)
     if sym is None:
-        return False, ("%s is not one of the two micros this loop has ever "
+        return False, ("%s is not one of the two nanos this loop has ever "
                        "been proven on (%s) — the protective stop path is "
                        "unproven for it"
                        % (asked or "that symbol", ", ".join(sorted(FUT_SPECS))))
     lead = ""
     if sym != asked:
-        lead = "an %s call trades as %s here (micros only, always), and " % (asked, sym)
+        lead = "an %s call trades as %s here (nanos only, always), and " % (asked, sym)
 
     doc, why = read_proof(proof_path)
     if why == "missing":
@@ -1195,11 +1201,11 @@ def protective_entries_reason(symbol):
 
 
 def protection_proof_summary(proof_path=None, module_path=None):
-    """(both micros ready, one short sentence about both) — the read-only line
+    """(both nanos ready, one short sentence about both) — the read-only line
     /mode ships and the popup shows. Per-symbol truth stays in
     protective_entries_ready(symbol); this only reports it in one string, so a
     popup can never mean something the refusal does not."""
-    syms = sorted(FUT_SPECS)
+    syms = sorted(FUT_TRADED)
     states = [(s, protection_proof_state(s, proof_path, module_path))
               for s in syms]
     shut = [s for s, (ok, _why) in states if not ok]
