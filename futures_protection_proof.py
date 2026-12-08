@@ -75,13 +75,43 @@ SYMBOLS = tuple(sorted(futures.FUT_TRADED))   # ("NES", "NNQ")
 STOP_POINTS = 10.0            # the same 10 points on both: $5 NES, $2 NNQ
 SPREAD_TICKS = 1              # a normal nano market is one tick wide
 COMMISSION_PER_SIDE = 1.25    # Webull futures, per contract per side (estimate)
-# Refuse below this buying power, per symbol: Webull's overnight INITIAL
-# margin for the nano (NES $280.50, NNQ $467.50, checked 2026-12-07) plus
-# ~$30 of room to be wrong, so even a failed exit leaves the position
-# margined overnight. Day margin (09:00-16:15 ET) is far lower ($28/$23);
-# the gate deliberately does not rely on it.
+# Refuse below this buying power, per symbol. Two bases:
+# - INITIAL basis: Webull's overnight INITIAL margin for the nano
+#   (NES $279.40, NNQ $464.20, Webull margin table checked 2026-12-08)
+#   plus ~$30 of room, so even a failed exit leaves the position margined
+#   overnight.
+# - INTRADAY basis: Webull's day margin (NES $27.94, NNQ $23.21) plus
+#   buffer for fees and the move to the stop. The dev docs put intraday
+#   margin in regular hours 09:30-16:00 ET (margin table: 09:00-16:15);
+#   this gate uses the narrower doc window and additionally refuses the
+#   intraday basis after 15:00 ET, so a failed exit still has an hour of
+#   intraday window left to flatten before the 16:15 cutoff.
 MIN_BP_BY_SYMBOL = {"NES": 310.0, "NNQ": 495.0}
+INTRADAY_MIN_BP_BY_SYMBOL = {"NES": 60.0, "NNQ": 60.0}
 MIN_FUTURES_BP = 500.0        # fallback for any other symbol
+INTRADAY_START_ET = (9, 30)   # dev-doc intraday margin window start
+INTRADAY_LAST_START_ET = (15, 0)  # last start that may use the intraday basis
+
+
+def min_bp_for(root, now_et=None):
+    """Buying-power gate for this symbol right now, and which basis set it.
+
+    Returns (min_bp, basis_label). The intraday basis applies only inside
+    Webull's intraday margin window with an hour to spare before its end;
+    outside that, the overnight initial-margin basis applies.
+    """
+    if now_et is None:
+        from zoneinfo import ZoneInfo
+        now_et = dt.datetime.now(ZoneInfo("America/New_York"))
+    start = now_et.replace(hour=INTRADAY_START_ET[0],
+                           minute=INTRADAY_START_ET[1], second=0,
+                           microsecond=0)
+    last = now_et.replace(hour=INTRADAY_LAST_START_ET[0],
+                          minute=INTRADAY_LAST_START_ET[1], second=0,
+                          microsecond=0)
+    if start <= now_et <= last and root in INTRADAY_MIN_BP_BY_SYMBOL:
+        return INTRADAY_MIN_BP_BY_SYMBOL[root], "intraday day-margin basis"
+    return MIN_BP_BY_SYMBOL.get(root, MIN_FUTURES_BP), "initial-margin basis"
 FILL_WAIT_S = 60.0            # how long a market order gets to come back FILLED
 FLAT_WAIT_S = 60.0
 POLL_S = 2.5                  # Order Detail is 2 per 2s — stay under it
@@ -351,15 +381,16 @@ def preflight(want_live, root):
         return False, client, None, None, None, (notes, bad)
 
     bp = client.futures_buying_power()
-    min_bp = MIN_BP_BY_SYMBOL.get(root, MIN_FUTURES_BP)
+    min_bp, bp_basis = min_bp_for(root)
     if bp is None:
         bad.append("Webull would not say what the futures account's buying "
                    "power is — a number this run depends on cannot be guessed")
     elif float(bp) < min_bp:
         bad.append("futures buying power is $%.2f, under the $%.0f this run "
-                   "requires" % (float(bp), min_bp))
+                   "requires (%s)" % (float(bp), min_bp, bp_basis))
     else:
-        notes.append("futures buying power $%.2f" % float(bp))
+        notes.append("futures buying power $%.2f (%s gate $%.0f)"
+                     % (float(bp), bp_basis, min_bp))
 
     contract = None
     try:
