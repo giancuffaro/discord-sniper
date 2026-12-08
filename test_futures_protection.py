@@ -676,7 +676,7 @@ class LiveStopWiring(unittest.TestCase):
         book, _notes = self._book_with_position(wb, their_stop=7010.0)
         book.arm_futures_stop('room|MES')
         payload = list(placed.values())[0]
-        self.assertEqual(payload['stop_price'], '6975')   # fill - 25
+        self.assertEqual(payload['stop_price'], '6990')   # fill - 10 (house fallback)
         texts = [e['text'] for e in book.snapshot()['events']]
         self.assertTrue(any('house stop' in t for t in texts), texts)
 
